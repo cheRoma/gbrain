@@ -524,7 +524,8 @@ describe('#8896 the Git effect commit is made by plumbing', () => {
     mkdirSync(bin);
     const refuse = refuseDetach ? `; case " $* " in *" --detach "*) echo 'error: unknown option detach' >&2; exit 129;; esac` : '';
     writeFileSync(join(bin, 'git'), ['#!/bin/sh',
-      `case " $* " in *" maintenance "*) echo "$*" >> '${log}'${refuse};; esac`,
+      // Simulate maintenance support independently of the host Git version.
+      `case " $* " in *" maintenance "*) echo "$*" >> '${log}'${refuse}; exit 0;; esac`,
       `PATH='${path}' exec '${Bun.which('git')!}' "$@"`, ''].join('\n'), { mode: 0o755 });
     const calls = () => { try { return readFileSync(log, 'utf8').trim().split('\n').map(line => line.slice(line.indexOf('maintenance'))); } catch { return []; } };
     return { PATH: `${bin}:${path}`, calls };
