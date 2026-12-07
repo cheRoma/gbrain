@@ -25,12 +25,13 @@
  * full_corpus, order_hunt) skips the full-suite job, so (c) rejects it.
  * Candidates on head M^2 (the merged PR head) come first, newest first; then
  * recent successful dispatch and push runs whose head tree equals M's tree. S
- * has no merged head, so only the landed pull request's own run counts: a head
- * GitHub names for S (commits/<sha>/pulls) with S's tree, whose newest dispatch
- * or push run decides, as in the remote gate: a newer failed or in-progress
- * full run gives no reuse, a cancelled run or one that skipped the full job
- * looks further back. S with no pull request behind it, or whose lookup fails,
- * runs in full. Any API error, cancelled, failed or in-progress attempt,
+ * has no merged head, so its tree alone decides: the heads with S's tree are
+ * the heads GitHub names for S (commits/<sha>/pulls), each with the first
+ * parents that still have that tree (a merge of master that changed no file),
+ * and the heads of recent dispatch and push runs with that tree. Their newest
+ * dispatch or push run decides, as in the remote gate: a newer failed or
+ * in-progress full run gives no reuse, a cancelled run or one that skipped the
+ * full job looks further back. Any API error, cancelled, failed or in-progress attempt,
  * missing or cheap artifact, tree mismatch or root commit gives reuse=false
  * with a reason.
  *
@@ -58,7 +59,8 @@ export const TREE_FILE = 'tree.json';
 export const REUSE_JOB = 'reused-full-suite';
 export const REUSE_ARTIFACT = 'reused-full-suite';
 export const REUSE_FILE = 'reuse.json';
-const MAX_FALLBACK_HEADS = 20;
+const MAX_FALLBACK_HEADS = 40;
+const COMMIT_CONCURRENCY = 6;
 const SHA = /^[0-9a-f]{40}$/;
 /** Full runs have the push shape; pull_request runs are the cheap tier. */
 export const CANDIDATE_EVENTS = ['workflow_dispatch', 'push'] as const;
@@ -73,6 +75,8 @@ export interface ReuseDeps {
   recentSuccessfulRuns(file: string): Promise<FullRun[]>;
   /** Head commits of the pull requests GitHub associates with commit `sha` (a squashed landing names its pull request); a fork head's runs are refused like any fork run. */
   pullHeads(sha: string): Promise<string[]>;
+  /** The newest workflow_dispatch and push runs of `file`, whatever their status (a failed run counts against its tree too). */
+  recentRuns(file: string): Promise<FullRun[]>;
   jobs(runId: number, attempt: number): Promise<JobRow[]>;
   artifact(runId: number, name: string): Promise<{ value?: unknown; reason?: string }>;
 }
@@ -83,13 +87,21 @@ export type Reason =
 export interface Rejection { run_id: number; reason: Reason; detail: string }
 export interface Decision { reuse: boolean; reason: Reason; detail: string; tree?: string; source?: { run_id: number; run_attempt: number; sha: string }; rejected: Rejection[] }
 
-async function reject(deps: ReuseDeps, p: Profile, run: FullRun, repo: string, pushTree: string, headTree: string): Promise<Omit<Rejection, 'run_id'> | undefined> {
+async function reject(
+  deps: ReuseDeps,
+  p: Profile,
+  run: FullRun,
+  repo: string,
+  pushTree: string,
+  headTree: string,
+  prefetchedJobs?: JobRow[],
+): Promise<Omit<Rejection, 'run_id'> | undefined> {
   const at = `run ${run.id} attempt ${run.run_attempt}`;
   if (run.head_repository?.full_name !== repo) return { reason: 'fork_run', detail: `${at} ran for ${run.head_repository?.full_name ?? 'an unknown repository'}, not ${repo}` };
   if (run.status !== 'completed') return { reason: 'run_in_progress', detail: `${at} is ${run.status}` };
   if (run.conclusion === 'cancelled') return { reason: 'run_cancelled', detail: `${at} was cancelled` };
   if (run.conclusion !== 'success') return { reason: 'run_failed', detail: `${at} concluded ${run.conclusion}` };
-  const jobs = (await deps.jobs(run.id, run.run_attempt)).filter(j => j.name === p.job);
+  const jobs = (prefetchedJobs ?? await deps.jobs(run.id, run.run_attempt)).filter(j => j.name === p.job);
   if (jobs.length === 0) return { reason: 'full_suite_missing', detail: `${at} has no ${p.job} job (not a full-profile run)` };
   if (jobs.length > 1) return { reason: 'full_suite_ambiguous', detail: `${at} has ${jobs.length} jobs named ${p.job}` };
   if (jobs[0]!.conclusion !== 'success') return { reason: 'full_suite_not_success', detail: `${at}'s ${p.job} job concluded ${jobs[0]!.conclusion}` };
@@ -98,9 +110,19 @@ async function reject(deps: ReuseDeps, p: Profile, run: FullRun, repo: string, p
   const rec = got.value as Record<string, unknown> | null;
   if (!rec || typeof rec !== 'object') return { reason: 'artifact_mismatch', detail: `${at}'s ${p.artifact} ${TREE_FILE} is not a JSON object` };
   if (rec.profile !== 'full') return { reason: 'artifact_not_full', detail: `${at}'s ${p.artifact} records profile ${String(rec.profile)}` };
-  const expected: Array<[string, string | number]> = [['run_id', run.id], ['run_attempt', run.run_attempt], ['sha', run.head_sha], ['event', run.event], ['workflow', p.workflow]];
+  const expected: Array<[string, string | number]> = [['run_id', run.id], ['sha', run.head_sha], ['event', run.event], ['workflow', p.workflow]];
   if (rec.head_sha !== undefined) expected.push(['head_sha', run.head_sha]);
   const wrong = expected.filter(([k, v]) => rec[k] !== v);
+  if (rec.run_attempt !== run.run_attempt) {
+    const recorded = rec.run_attempt;
+    const currentStart = jobs[0]!.started_at;
+    let carriedOver = false;
+    if (typeof recorded === 'number' && Number.isSafeInteger(recorded) && recorded >= 1 && recorded < run.run_attempt && currentStart) {
+      const prior = (await deps.jobs(run.id, recorded)).filter(j => j.name === p.job);
+      carriedOver = prior.length === 1 && prior[0]!.conclusion === 'success' && prior[0]!.started_at === currentStart;
+    }
+    if (!carriedOver) wrong.push(['run_attempt', run.run_attempt]);
+  }
   if (wrong.length) return { reason: 'artifact_mismatch', detail: `${at}'s ${p.artifact} records ${wrong.map(([k, v]) => `${k} ${String(rec[k])} (expected ${v})`).join(', ')}` };
   if (rec.tree !== pushTree) return { reason: 'tree_mismatch', detail: `${at} tested tree ${String(rec.tree)}, the push tree is ${pushTree}` };
   if (rec.tree !== headTree) return { reason: 'tree_mismatch', detail: `${at} recorded tree ${String(rec.tree)} but its head ${run.head_sha} has tree ${headTree}` };
@@ -145,31 +167,77 @@ export async function decide(deps: ReuseDeps, p: Profile, sha: string, repo: str
 }
 
 /**
- * A one-parent push (a squashed landing) has no merged head, so only the landed pull request's own run can stand in:
- * the heads GitHub names for the commit, with the push's tree. Every run on those heads is read by head, and the
- * newest one decides. A push no pull request names (a hand revert, a direct push) always runs in full.
+ * A one-parent push (a squashed landing, a hand revert, a direct push) has no merged head, so its tree alone decides:
+ * the newest full run on any head with that tree, as in the remote gate. The landed pull request's head counts, and
+ * so do its first parents with the same tree, since a merge of master that changed no file leaves the full run on the
+ * commit before it.
  */
 async function decideOneParent(deps: ReuseDeps, p: Profile, sha: string, tree: string, repo: string, rejected: Rejection[]): Promise<Decision> {
-  const heads: string[] = [];
+  const seeds: string[] = [];
+  const seenSeeds = new Set<string>([sha]);
   for (const head of new Set(await deps.pullHeads(sha))) {
-    if (head !== sha && (await deps.commit(head)).tree === tree) heads.push(head);
+    const queue = [head];
+    let walked = 0;
+    while (queue.length && walked < MAX_FALLBACK_HEADS) {
+      const at = queue.shift()!;
+      if (seenSeeds.has(at)) continue;
+      seenSeeds.add(at);
+      walked++;
+      const c = await deps.commit(at);
+      if (c.tree !== tree) continue;
+      seeds.push(at);
+      for (const parent of c.parents) {
+        if (!seenSeeds.has(parent)) queue.push(parent);
+      }
+    }
   }
-  const runs = (await Promise.all(heads.map(async head => (await deps.runsForHead(p.file, head)).filter(r => r.head_sha === head && isCandidate(r) && r.head_repository?.full_name === repo)))).flat().sort((a, b) => b.id - a.id);
+  const found = await newestFullRun(deps, p, await sameTreeHeads(deps, p, tree, repo, seeds, sha), tree, repo, rejected);
+  if (found && !found.why) return accept(found.run, tree, rejected, `head ${found.run.head_sha.slice(0, 12)} (same tree as the one-parent push)`);
+  if (found?.why) return { reuse: false, reason: found.why.reason, detail: `the newest full run on tree ${tree} decides: ${found.why.detail}`, tree, rejected };
+  if (!rejected.length) return { reuse: false, reason: 'no_candidate', detail: `no ${p.workflow} workflow_dispatch or push run exists on a head with tree ${tree} (the pull request heads GitHub names for one-parent push ${sha} or recent runs)`, tree, rejected };
+  return { reuse: false, reason: rejected[0]!.reason, detail: rejected.map(r => r.detail).join('; '), tree, rejected };
+}
+
+/** `seeds` plus the heads of recent dispatch and push runs whose commit has `tree`, never `skip` (the push itself). */
+async function sameTreeHeads(deps: ReuseDeps, p: Profile, tree: string, repo: string, seeds: string[], skip?: string): Promise<string[]> {
+  const shas = [...seeds];
+  const seen = new Set<string>(shas);
+  const candidates: string[] = [];
+  for (const run of (await deps.recentRuns(p.file)).sort((a, b) => b.id - a.id)) {
+    if (!isCandidate(run) || run.head_sha === skip || seen.has(run.head_sha) || run.head_repository?.full_name !== repo) continue;
+    seen.add(run.head_sha);
+    candidates.push(run.head_sha);
+    if (candidates.length >= MAX_FALLBACK_HEADS) break;
+  }
+  for (let i = 0; i < candidates.length; i += COMMIT_CONCURRENCY) {
+    const batch = candidates.slice(i, i + COMMIT_CONCURRENCY);
+    const commits = await Promise.all(batch.map(sha => deps.commit(sha)));
+    for (let j = 0; j < batch.length; j++) {
+      if (commits[j]!.tree === tree) shas.push(batch[j]!);
+    }
+  }
+  return shas;
+}
+
+/**
+ * The newest full run across `shas` that decides: a passed complete one (no `why`), or one in progress, failed or with
+ * a failed full job (`why` says which). A run that skipped its full job or lacks it (a diagnostic dispatch, a push
+ * that reused) and any other rejected run is recorded in `rejected` and passed over. Undefined when none decides.
+ */
+async function newestFullRun(deps: ReuseDeps, p: Profile, shas: string[], tree: string, repo: string, rejected: Rejection[]): Promise<{ run: FullRun; why?: Omit<Rejection, 'run_id'> } | undefined> {
+  const runs = (await Promise.all(shas.map(async sha => (await deps.runsForHead(p.file, sha)).filter(r => r.head_sha === sha && isCandidate(r) && r.head_repository?.full_name === repo)))).flat().sort((a, b) => b.id - a.id);
   for (const run of runs) {
-    const full = (await deps.jobs(run.id, run.run_attempt)).filter(j => j.name === p.job);
+    const attemptJobsList = await deps.jobs(run.id, run.run_attempt);
+    const full = attemptJobsList.filter(j => j.name === p.job);
     if (full.some(j => j.conclusion === 'skipped') || (run.status === 'completed' && full.length === 0)) {
       rejected.push({ run_id: run.id, reason: 'full_suite_missing', detail: `run ${run.id} attempt ${run.run_attempt} did not run ${p.job} (not a full-profile run)` });
       continue;
     }
-    const why = await reject(deps, p, run, repo, tree, tree);
-    if (!why) return accept(run, tree, rejected, `head ${run.head_sha.slice(0, 12)} (same tree as the one-parent push)`);
+    const why = await reject(deps, p, run, repo, tree, tree, attemptJobsList);
+    if (!why || why.reason === 'run_in_progress' || why.reason === 'run_failed' || why.reason === 'full_suite_not_success') return { run, why };
     rejected.push({ run_id: run.id, ...why });
-    if (why.reason === 'run_in_progress' || why.reason === 'run_failed' || why.reason === 'full_suite_not_success') {
-      return { reuse: false, reason: why.reason, detail: `the newest full run on tree ${tree} decides: ${why.detail}`, tree, rejected };
-    }
   }
-  if (!rejected.length) return { reuse: false, reason: 'no_candidate', detail: `no pull request GitHub names for one-parent push ${sha} has a head with tree ${tree} and a ${p.workflow} workflow_dispatch or push run`, tree, rejected };
-  return { reuse: false, reason: rejected[0]!.reason, detail: rejected.map(r => r.detail).join('; '), tree, rejected };
+  return undefined;
 }
 
 function accept(run: FullRun, tree: string, rejected: Rejection[], where: string): Decision {
@@ -198,8 +266,6 @@ export interface ExecutedCounts { tests: number; failed: number; partial?: numbe
 export const LEDGER_JOB = 'executed-receipts';
 export interface GateDecision { state: GateState; detail: string; tests?: number; failed?: number; partial?: number; url?: string }
 export interface GateDeps extends ReuseDeps {
-  /** The newest workflow_dispatch and push runs of `file`, whatever their status (a failed run counts against its tree too). */
-  recentRuns(file: string): Promise<FullRun[]>;
   /** Executed (pass, fail) test identities in the run's executed-identities artifact, each job at its newest attempt (`ledgerAttempt` when an earlier attempt wrote it), or why they cannot be read. */
   executed(run: FullRun): Promise<ExecutedCounts | { reason: string; transient?: boolean }>;
 }
@@ -209,30 +275,13 @@ export async function decideGate(deps: GateDeps, p: Profile, head: string, tree:
   try {
     const headTree = (await deps.commit(head)).tree;
     if (headTree !== tree) return { state: 'none', detail: `${p.workflow}: commit ${head} has tree ${headTree} on GitHub, not the working tree ${tree}` };
-    const shas = [head];
-    const trees = new Map<string, string>();
-    for (const run of (await deps.recentRuns(p.file)).sort((a, b) => b.id - a.id)) {
-      if (!isCandidate(run) || run.head_sha === head || run.head_repository?.full_name !== repo || trees.has(run.head_sha)) continue;
-      if (trees.size >= MAX_FALLBACK_HEADS) break;
-      trees.set(run.head_sha, (await deps.commit(run.head_sha)).tree);
-      if (trees.get(run.head_sha) === tree) shas.push(run.head_sha);
+    const found = await newestFullRun(deps, p, await sameTreeHeads(deps, p, tree, repo, [head]), tree, repo, rejected);
+    if (found && !found.why) {
+      const d = await gateAccept(deps, p, found.run, tree, repo);
+      return d.state === 'rejected' && found.run.head_sha !== head ? { ...d, state: 'none' } : d;
     }
-    const runs = (await Promise.all(shas.map(async sha => (await deps.runsForHead(p.file, sha)).filter(r => r.head_sha === sha && isCandidate(r))))).flat().sort((a, b) => b.id - a.id);
-    for (const run of runs) {
-      const full = (await deps.jobs(run.id, run.run_attempt)).filter(j => j.name === p.job);
-      if (full.some(j => j.conclusion === 'skipped') || (run.status === 'completed' && full.length === 0)) {
-        rejected.push({ run_id: run.id, reason: 'full_suite_missing', detail: `run ${run.id} attempt ${run.run_attempt} did not run ${p.job} (not a full-profile run)` });
-        continue;
-      }
-      const why = await reject(deps, p, run, repo, tree, tree);
-      if (!why) {
-        const d = await gateAccept(deps, p, run, tree, repo);
-        return d.state === 'rejected' && run.head_sha !== head ? { ...d, state: 'none' } : d;
-      }
-      if (why.reason === 'run_in_progress') return { state: 'pending', detail: `${p.workflow} ${why.detail}` };
-      if (why.reason === 'run_failed' || why.reason === 'full_suite_not_success') return { state: 'failed', detail: `${p.workflow} ${why.detail}`, url: runUrl(repo, run) };
-      rejected.push({ run_id: run.id, ...why });
-    }
+    if (found?.why?.reason === 'run_in_progress') return { state: 'pending', detail: `${p.workflow} ${found.why.detail}` };
+    if (found?.why) return { state: 'failed', detail: `${p.workflow} ${found.why.detail}`, url: runUrl(repo, found.run) };
   } catch (e) {
     return { state: 'none', detail: `${p.workflow}: reading commits, runs, jobs or artifacts failed: ${e instanceof Error ? e.message : String(e)}` };
   }
@@ -319,10 +368,17 @@ export async function attemptJobs(client: GitHubClient, runId: number, attempt: 
 }
 
 export function apiDeps(client: GitHubClient): ReuseDeps {
+  const commits = new Map<string, Promise<Commit>>();
   return {
-    async commit(sha) {
-      const c = await client.request<{ tree: { sha: string }; parents: Array<{ sha: string }> }>('GET', `repos/{repo}/git/commits/${sha}`);
-      return { tree: c.tree.sha, parents: c.parents.map(x => x.sha) };
+    commit(sha) {
+      const cached = commits.get(sha);
+      if (cached) return cached;
+      const pending = client
+        .request<{ tree: { sha: string }; parents: Array<{ sha: string }> }>('GET', `repos/{repo}/git/commits/${sha}`)
+        .then(c => ({ tree: c.tree.sha, parents: c.parents.map(x => x.sha) }))
+        .catch(e => { commits.delete(sha); throw e; });
+      commits.set(sha, pending);
+      return pending;
     },
     async runsForHead(file, sha) {
       return (await client.request<{ workflow_runs: FullRun[] }>('GET', `repos/{repo}/actions/workflows/${file}/runs?head_sha=${sha}&per_page=100`)).workflow_runs;
@@ -334,6 +390,10 @@ export function apiDeps(client: GitHubClient): ReuseDeps {
     async pullHeads(sha) {
       return (await client.request<Array<{ head: { sha: string } }>>('GET', `repos/{repo}/commits/${sha}/pulls`)).map(pr => pr.head.sha);
     },
+    async recentRuns(file) {
+      const pages = await Promise.all(CANDIDATE_EVENTS.map(event => client.request<{ workflow_runs: FullRun[] }>('GET', `repos/{repo}/actions/workflows/${file}/runs?event=${event}&per_page=100`)));
+      return pages.flatMap(p => p.workflow_runs);
+    },
     jobs: (runId, attempt) => attemptJobs(client, runId, attempt),
     artifact: (runId, name) => fetchArtifactJson(client, runId, name, TREE_FILE),
   };
@@ -342,10 +402,6 @@ export function apiDeps(client: GitHubClient): ReuseDeps {
 export function gateDeps(client: GitHubClient): GateDeps {
   return {
     ...apiDeps(client),
-    async recentRuns(file) {
-      const pages = await Promise.all(CANDIDATE_EVENTS.map(event => client.request<{ workflow_runs: FullRun[] }>('GET', `repos/{repo}/actions/workflows/${file}/runs?event=${event}&per_page=100`)));
-      return pages.flatMap(p => p.workflow_runs);
-    },
     async executed(run) {
       const got = await fetchArtifactJson(client, run.id, 'executed-identities', 'executed-identities.json');
       if (got.reason) return got.transient ? { reason: got.reason, transient: true } : { reason: got.reason };

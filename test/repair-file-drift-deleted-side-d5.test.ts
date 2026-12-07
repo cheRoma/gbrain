@@ -26,13 +26,14 @@ import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { performManagedSync } from '../src/core/persistence/sync-run.ts';
 import { repairRunner } from '../src/core/repair/registry.ts';
 import { resolveRepairScope } from '../src/core/repair/core.ts';
+import { stripGitIdentityEnv } from './helpers/git-identity-env.ts';
 import { managedBrain, settleManagedGitEffects } from './helpers/managed-brain.ts';
 import { requirePostgresTestDatabase, testBackends } from './helpers/test-backends.ts';
 import { TEST_WRITE_ATTRIBUTION } from './helpers/write-attribution.ts';
 
 const logger = { info() {}, warn() {}, error() {} };
 const git = (root: string, ...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid',
-  '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  '-c', 'commit.gpgsign=false', ...args], { encoding: 'utf8', env: stripGitIdentityEnv(), stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const commit = (root: string, message: string) => { git(root, 'add', '-A'); git(root, 'commit', '-qm', message); };
 const note = (title: string, body: string) => `---\ntype: concept\ntitle: ${title}\n---\n\n${body}\n`;
 const OPTS = { sourceId: 'default', noPull: true, noEmbed: true, noExtract: true };
@@ -207,5 +208,17 @@ for (const backend of testBackends()) describe(`[${backend}] PR A item 5: repair
       expect(uncommitted.residuals).toMatchObject({ deletion_uncommitted: 1, other_provenance: 2 });
       expect(uncommitted.listing![0]!.detail).toContain('deletion uncommitted: HEAD still holds the file');
     }
+
+    // On a read-only mirror the purged_differs --prefer database preview still plans remove_file; the coordinator's mirror guard
+    // refuses any prepared file target, a removal included, so its apply leaves the upstream file and the checkout as they were.
+    await engine.executeRaw(`UPDATE sources SET config = config || '{"mirror_read_only": true}'::jsonb WHERE id='default'`);
+    const mirrorPreview = await run(engine, { state: 'purged_differs', prefer: 'database' });
+    expect(pages(mirrorPreview)).toEqual([expect.objectContaining({ slug: 'notes/gamma-example', action: 'remove_file' })]);
+    const mirrorBefore = await state(engine, root);
+    const mirrorApplied = await run(engine, { state: 'purged_differs', prefer: 'database', expect: mirrorPreview.preview_hash! });
+    expect(existsSync(join(root, 'notes/gamma-example.md'))).toBe(true);
+    const mirrorAfter = await state(engine, root);
+    expect([mirrorAfter.files, mirrorAfter.head, mirrorAfter.status]).toEqual([mirrorBefore.files, mirrorBefore.head, mirrorBefore.status]);
+    expect(mirrorApplied.outcomes).not.toHaveProperty('repaired');
   }, { databaseUrl, setup }), 300_000);
 });

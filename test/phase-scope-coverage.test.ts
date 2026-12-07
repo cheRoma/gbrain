@@ -54,8 +54,9 @@ describe('PHASE_SCOPE coverage', () => {
     // questions adds 'standing_questions' for 27.
     // #6188 adds 'fence_repair' for 28; #6377 adds 'content_repair' for 29; #6865 adds 'unindexed_files' for 30.
     // GBRA-216 adds 'claim_conflicts' for 31; GBRA-438 splits 'bookkeeping_gc' out of purge for 32.
-    expect(ALL_PHASES.length).toBe(33); // Fork: upstream phases + link_chat.
-    expect(Object.keys(PHASE_SCOPE).length).toBe(33); // Fork: upstream phases + link_chat.
+    // Nightly learning PR 1 adds 'learning_derive' for 33; #9906 adds 'synthesize_people' for 34.
+    expect(ALL_PHASES.length).toBe(35); // Downstream: upstream phases plus link_chat.
+    expect(Object.keys(PHASE_SCOPE).length).toBe(35); // Downstream: upstream phases plus link_chat.
   });
 
   test('embed remains global (the headline brain-wide phase)', () => {

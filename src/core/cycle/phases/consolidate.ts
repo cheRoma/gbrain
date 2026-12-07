@@ -32,7 +32,7 @@ import { sameInstantTies, type SameInstantTie } from '../../facts/claim-ties.ts'
 import { createHash } from 'node:crypto';
 import { isAborted } from '../../abort-check.ts';
 import { classifyItemFailure, ItemRun } from '../../item-failure.ts';
-import { maintenancePreflight, submitMaintenanceConsolidation, type MaintenanceAuthority } from '../../persistence/prepared-maintenance.ts';
+import { consolidationCloses, maintenancePreflight, submitMaintenanceConsolidation, type MaintenanceAuthority } from '../../persistence/prepared-maintenance.ts';
 import { clearConsolidationTies, consolidationRestored, factPreimages, holdConsolidationTie, recordConsolidationGeneration } from '../../generations/adapters/fact-rows.ts';
 import { managedPersistenceEnabled } from '../../persistence/ownership.ts';
 import { DreamWriteDeferralPass } from '../dream-write-deferral.ts';
@@ -118,9 +118,10 @@ export const DEFAULT_CLUSTER_THRESHOLD = 0.85;
 
 /**
  * v0.35.4 (D-CDX-4 part 2) — chronological valid_until writeback.
- * Sort the cluster by (valid_from ASC, id ASC); walk consecutive
- * pairs; stamp the older fact's valid_until = next_newer.valid_from.
- * The newest fact keeps valid_until = NULL. This makes the facts
+ * Sort the cluster by (valid_from ASC, id ASC); stamp each fact's
+ * valid_until = the valid_from of the next fact that says something
+ * else, by claim text and typed value (consolidationCloses). A restatement of the same claim does not
+ * end the fact before it; the newest value keeps valid_until = NULL. This makes the facts
  * table a proper bitemporal record without the contradiction probe
  * having to mutate it (preserves auto-supersession.ts:4 invariant —
  * see also R8 test guard).
@@ -128,25 +129,28 @@ export const DEFAULT_CLUSTER_THRESHOLD = 0.85;
  * Idempotent: re-running on the same cluster produces the same
  * chronological order and the same valid_until values. No-op if
  * valid_until is already correct.
+ *
+ * GST-4049: a fact with no event date takes its place at its save time but
+ * never ends a dated one (consolidationCloses), and a close never moves an
+ * expiry the fact already carries (`remember --ttl`) later.
  */
+const eventTime = (f: FactRow): Date => f.valid_from ?? f.created_at;
+
 async function writeValidUntilChain(tx: BrainEngine, cluster: FactRow[]): Promise<void> {
-  const chronological = [...cluster].sort((a, b) => {
-    const t = a.valid_from.getTime() - b.valid_from.getTime();
-    if (t !== 0) return t;
-    return a.id - b.id;
-  });
-  for (let i = 0; i < chronological.length - 1; i++) {
-    const older = chronological[i];
-    const newer = chronological[i + 1];
+  const values = new Map((await tx.executeRaw<{ id: number; claim_value: number | string | null }>(
+    'SELECT id, claim_value FROM facts WHERE id = ANY($1::bigint[])', [cluster.map(f => f.id)])).map(r => [Number(r.id), r.claim_value]));
+  const members = [...cluster].sort((a, b) => a.id - b.id);
+  for (const { member: older, next: newer } of consolidationCloses(members, f => ({ text: f.fact, value: values.get(f.id),
+    at: eventTime(f).getTime(), dated: f.valid_from !== null }))) {
     await tx.executeRaw(
-      // Only UPDATE when the new value would actually change. Avoids
-      // touching updated_at on no-op rewrites and keeps idempotency
-      // observable in the DB (zero affected rows on stable re-run).
+      // The successor's effective time is read in SQL, so the close keeps its full precision. Only UPDATE when the new
+      // value would actually change: no updated_at churn, and zero affected rows on a stable re-run.
       `UPDATE facts
-         SET valid_until = $1
-       WHERE id = $2
-         AND (valid_until IS DISTINCT FROM $1)`,
-      [newer.valid_from, older.id],
+         SET valid_until = LEAST(valid_until, s.at)
+        FROM (SELECT COALESCE(valid_from, created_at) AS at FROM facts WHERE id = $1) s
+       WHERE facts.id = $2
+         AND facts.valid_until IS DISTINCT FROM LEAST(facts.valid_until, s.at)`,
+      [newer.id, older.id],
     );
   }
 }
@@ -199,8 +203,8 @@ export async function runPhaseConsolidate(
   // #5575 write gate: unmanaged takes are gated here (managed ones in takes-prepare); read once per run.
   let gateConfig: WriteGateConfig | undefined;
 
-  // Pull every (source_id, entity_slug) bucket of unconsolidated facts.
-  // Uses the partial idx_facts_unconsolidated index.
+  // Pull every (source_id, entity_slug) bucket of unconsolidated facts whose entity is a live page (a take needs one, and
+  // GBRA-574: an unbacked name key has none, so its bucket is never read). Uses the partial idx_facts_unconsolidated index.
   let buckets: Array<{ source_id: string; entity_slug: string; count: number }>;
   try {
     buckets = await engine.executeRaw<{
@@ -212,6 +216,7 @@ export async function runPhaseConsolidate(
         AND expired_at IS NULL
         AND (valid_until IS NULL OR valid_until > now())
         AND entity_slug IS NOT NULL
+        AND EXISTS (SELECT 1 FROM pages bucket_page WHERE bucket_page.source_id = facts.source_id AND bucket_page.slug = facts.entity_slug AND bucket_page.deleted_at IS NULL)
         AND (attributed_to IS NULL OR attributed_to = 'user')
         AND ($2::boolean=false OR visibility='world')
         AND ($1::text IS NULL OR source_id=$1) AND NOT ${readersSourcedFactSql('facts')}
@@ -270,10 +275,8 @@ export async function runPhaseConsolidate(
       }
 
       // Age gate: oldest must be at least minOldestAgeMs old.
-      const oldest = unconsolidated.reduce((min, f) =>
-        f.valid_from.getTime() < min.valid_from.getTime() ? f : min,
-      );
-      if (Date.now() - oldest.valid_from.getTime() < minOldestAgeMs) {
+      const oldest = Math.min(...unconsolidated.map(f => (f.valid_from ?? f.created_at).getTime()));
+      if (Date.now() - oldest < minOldestAgeMs) {
         bucketsSkipped += 1;
         continue;
       }
@@ -315,7 +318,7 @@ export async function runPhaseConsolidate(
         const avgWeight = cluster.reduce((s, f) => s + f.confidence, 0) / cluster.length;
         const sources = Array.from(new Set(cluster.map(c => c.source_session ?? c.source).filter(Boolean))).join(',');
         const sinceISO = cluster
-          .map(c => c.valid_from)
+          .map(c => c.valid_from ?? c.created_at)
           .reduce((min, d) => (d < min ? d : min))
           .toISOString()
           .slice(0, 10);
@@ -388,7 +391,7 @@ export async function runPhaseConsolidate(
         // Write gate on a new take: reject skips the cluster; hold records it for review and leaves the facts unconsolidated.
         const takeRow = { page_id: pageId, row_num: nextRowNum, claim: best.fact, kind: 'fact', holder: 'self', weight: clamp01(avgWeight),
           since_date: sinceISO, source: sources.slice(0, 200), active: true };
-        const gate = existing.length ? null : await gateNewTake(engine, derivation, takeRow, { sourceId: b.source_id, slug: b.entity_slug },
+        const gate = existing.length ? null : await gateNewTake(engine, derivation, takeRow, { sourceId: b.source_id, slug: b.entity_slug, pageId },
           gateConfig ??= (await loadImportSanityConfig(engine)).writeGate ?? DEFAULT_WRITE_GATE_CONFIG);
         if (gate && gate.action !== 'insert') { if (gate.action === 'hold') clustersGateHeld++; else clustersGateRejected++; continue; }
         const written = await derivedMaintenanceTransaction<{ created: boolean; takeId: number | null } | null>(engine, derivation, async tx => {
@@ -478,7 +481,7 @@ export async function runPhaseConsolidate(
  * inserts on `insert` (recording a flag receipt) and skips otherwise.
  */
 async function gateNewTake(engine: BrainEngine, derivation: { trust: WriteTrust; inputs: readonly TaintInput[] },
-  takeRow: { claim: string; source: string } & Record<string, unknown>, at: { sourceId: string; slug: string }, cfg: WriteGateConfig): Promise<GatedRowDecision> {
+  takeRow: { claim: string; source: string } & Record<string, unknown>, at: { sourceId: string; slug: string; pageId?: number }, cfg: WriteGateConfig): Promise<GatedRowDecision> {
   const gate = decideTakeWrite({ claim: takeRow.claim, source: takeRow.source }, { ...at, payload: takeRow,
     input: { tier: derivation.trust.tier, origin: derivation.trust.origin, requestId: null }, cfg });
   if (gate.action === 'hold') await derivedMaintenanceTransaction(engine, derivation, async tx => ({ result: await recordWriteGateHold(tx, gate.hold!), rows: [] }));
@@ -499,8 +502,8 @@ export interface SameInstantCluster {
 const SAME_INSTANT_SAMPLES = 20;
 
 function clusterTie(cluster: FactRow[], claims: Map<number, ClaimShape>): SameInstantTie | undefined {
-  return sameInstantTies(cluster.map(f => ({ id: f.id, at: f.valid_from.getTime(), metric: claims.get(f.id)?.metric ?? null,
-    unit: claims.get(f.id)?.unit ?? null, period: claims.get(f.id)?.period ?? null })))[0];
+  return sameInstantTies(cluster.flatMap(f => f.valid_from ? [{ id: f.id, at: f.valid_from.getTime(), metric: claims.get(f.id)?.metric ?? null,
+    unit: claims.get(f.id)?.unit ?? null, period: claims.get(f.id)?.period ?? null }] : []))[0];
 }
 
 /**
@@ -614,7 +617,7 @@ export function untypedClusterThreshold(threshold: number): number {
  * pipeline ensures embeddings are computed at insertFact time.
  */
 export function clusterFacts(facts: FactRow[], threshold: number, claims: Map<number, ClaimShape> = new Map()): FactRow[][] {
-  const sorted = [...facts].sort((a, b) => b.valid_from.getTime() - a.valid_from.getTime());
+  const sorted = [...facts].sort((a, b) => (b.valid_from ?? b.created_at).getTime() - (a.valid_from ?? a.created_at).getTime());
   const clusters: FactRow[][] = [];
   for (const f of sorted) {
     if (!f.embedding || !f.embedding_model || f.embedded_text_hash !== createHash('md5').update(f.fact).digest('hex')) {

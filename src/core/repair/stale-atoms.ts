@@ -43,6 +43,7 @@ import { preparePageMutation } from '../persistence/page-prepare.ts';
 import { bumpAtomGeneration, managedAtomCompletedSql, managedAtomSession, publishManagedAtomGeneration, type AtomOrigin } from '../persistence/atom-maintenance.ts';
 import { atomGenerationAdapter, atomOwnerKey, readAtomInput } from '../generations/adapters/atoms.ts';
 import { atomOriginSlugSql } from '../persistence/atom-origin.ts';
+import { stampDerivedRetirement } from '../persistence/derived-retirement-hold.ts';
 import { publishGeneration } from '../generations/publish.ts';
 import { clearApprovedSet, loadApprovedSet, previewChangedError, previewHash, saveApprovedSet } from '../persistence/preview-approval.ts';
 import { afterCursor, type RepairHandler, type RepairItem, type RepairItemOutcome, type RepairPlan, type RepairScope } from './core.ts';
@@ -118,6 +119,12 @@ async function staleAtoms(db: BrainEngine, sourceIds: string[], atomId?: number)
      ORDER BY CASE class WHEN 'origin_gone' THEN 1 ELSE 2 END, id`, [sourceIds, atomId ?? null]);
   return rows.map(row => ({ ...row, id: Number(row.id), managed: row.managed === true,
     origin_page_id: row.origin_page_id === null ? null : Number(row.origin_page_id), chars: Number(row.chars) }));
+}
+
+/** #8848: how many live atoms of these sources the preview would list, by class; doctor's atom_provenance_drift warns on these alone. */
+export async function countRetirableStaleAtoms(db: BrainEngine, sourceIds: string[]): Promise<Record<StaleAtomClass, number>> {
+  const atoms = await staleAtoms(db, sourceIds);
+  return { origin_gone: atoms.filter(atom => atom.class === 'origin_gone').length, origin_changed: atoms.filter(atom => atom.class === 'origin_changed').length };
 }
 
 function sameAtom(live: StaleAtom | undefined, approved: StaleAtom): boolean {
@@ -209,8 +216,7 @@ async function retireStaleAtom(ctx: OperationContext, atom: StaleAtom): Promise<
 }
 
 async function stampRetirement(tx: BrainEngine, atom: StaleAtom, stamp = true): Promise<void> {
-  if (stamp) await tx.executeRaw(`UPDATE pages SET frontmatter=frontmatter||jsonb_build_object('retired_by',$1::text,'retired_at',$2::text)
-    WHERE id=$3 AND source_id=$4 AND deleted_at IS NOT NULL`, [STALE_ATOMS_RETIRED_BY, new Date().toISOString(), atom.id, atom.source_id]);
+  if (stamp) await stampDerivedRetirement(tx, atom.source_id, [atom.slug], STALE_ATOMS_RETIRED_BY);
   if (atom.origin_page_id === null) return;
   const [{ incarnation }] = await tx.executeRaw<{ incarnation: string }>('SELECT incarnation::text AS incarnation FROM sources WHERE id=$1', [atom.source_id]);
   await bumpAtomGeneration(tx, atom.source_id, incarnation, atom.origin_page_id, atom.class === 'origin_changed' ? atom.origin_hash : null);

@@ -20,7 +20,7 @@ import { alignWithStored } from './align-stored.ts';
 import { digest } from './digest.ts';
 import { isDeclaredReason, isNeverFiledDerivedPage } from './git-declared.ts';
 import { classifyDrift } from './reconcile-additive.ts';
-import { reconcileCanonical } from './reconcile-merge.ts';
+import { contentCanonical } from './reconcile-merge.ts';
 import { reconcileFileReading } from './reconcile-state.ts';
 import { SYNC_READ_BOUND } from './sync-blobs.ts';
 import { RestoreTargetError, restoreFilePath } from '../restore-target.ts';
@@ -132,7 +132,7 @@ export function compareInlineExportFile(raw: Buffer, importPath: string, snapsho
   const { page, tags } = snapshot;
   const file = canonicalFile(raw, importPath, page);
   if (file.state !== 'parsed') return file;
-  const database = reconcileCanonical(page, tags);
+  const database = contentCanonical(page, tags);
   if (digest(file.canonical) === digest(database)) return { state: 'equal' };
   return { state: 'differs', paths: classifyDrift(file.canonical, database).paths.map(p => p.path) };
 }
@@ -143,7 +143,7 @@ export function compareInlineExportFile(raw: Buffer, importPath: string, snapsho
  * both ways, because a version archived before the retype matches the file as written and one archived after it matches
  * the file with the stamp kept.
  */
-function canonicalFile(raw: Buffer, importPath: string, page: ExportSnapshot['page'], retypeStamp = true): { state: 'parsed'; canonical: ReturnType<typeof reconcileCanonical> }
+function canonicalFile(raw: Buffer, importPath: string, page: ExportSnapshot['page'], retypeStamp = true): { state: 'parsed'; canonical: ReturnType<typeof contentCanonical> }
   | { state: 'differs'; paths: string[] } | { state: 'unparseable'; reason: UnparseableReason } {
   const text = raw.toString('utf8');
   if (!Buffer.from(text).equals(raw)) return { state: 'unparseable', reason: 'not_utf8' };
@@ -152,7 +152,7 @@ function canonicalFile(raw: Buffer, importPath: string, page: ExportSnapshot['pa
   if (parsed.errors?.some(e => !['MISSING_OPEN', 'EMPTY_FRONTMATTER'].includes(e.code))) return { state: 'unparseable', reason: 'frontmatter' };
   if (parsed.slug !== page.slug) return { state: 'differs', paths: ['/slug'] };
   alignWithStored(parsed, page, reading.inferred, retypeStamp);
-  return { state: 'parsed', canonical: reconcileCanonical(parsed, parsed.tags) };
+  return { state: 'parsed', canonical: contentCanonical(parsed, parsed.tags) };
 }
 
 export type ObjectFormat = 'sha1' | 'sha256';
@@ -313,18 +313,29 @@ export interface EvidenceSubject { id: string; slug: string; revision: string | 
 
 interface HistoryEntry { oid: string; at: number; seq: number }
 
+const PATHSPEC_LIMIT = 32;
+
 /**
- * One filter-free `git log --raw` walk of `tip` under `scope` (Git-root relative; '' is the whole repository): per path of
- * `interest` (Git-root relative), the blobs it held, newest first, a blob it held again after another kept again (a
- * revert), at most `depth` + 1 each (the tip's own blob is usually the first). Null when Git could not answer.
+ * One filter-free `git log --raw` walk of `tip` (newest first in topological order) limited to the paths of `interest`
+ * under `scope` (both Git-root relative; '' is the whole repository): per path, the blobs it held, newest first, a blob it
+ * held again after another kept again (a revert), at most `depth` + 1 each (the tip's own blob is usually the first).
+ * The paths go to Git on stdin after `--`, each as a `:(literal)` pathspec, so Git prunes every commit that touches none
+ * of them (#8687). Git matches every walked entry against every pathspec, so past PATHSPEC_LIMIT paths the whole-scope walk
+ * is the cheaper one; a path with CR or LF cannot be an LF-delimited stdin record. Either walks the whole scope instead.
+ * Null when Git could not answer.
  */
 export async function readPathHistory(root: string, tip: string, scope: string, interest: ReadonlySet<string>, depth = EVIDENCE_DEPTH): Promise<Map<string, HistoryEntry[]> | null> {
   const history = new Map<string, HistoryEntry[]>();
-  if (!interest.size) return history;
+  const under = scope ? `${scope}/` : '';
+  const paths = [...interest].filter(path => path.startsWith(under) && path.length > under.length && !path.includes('\0'));
+  if (!paths.length) return history;
+  const wholeScope = paths.length > PATHSPEC_LIMIT || paths.some(path => /[\r\n]/.test(path));
+  const stdin = wholeScope ? undefined : ['--', ...paths.map(path => `:(literal)${path}`), ''].join('\n');
   const splitter = new NulRecordSplitter();
   let at = 0, seq = 0, raw: string | null = null;
-  const result = await hardenedGitStream(root, ['log', ...HISTORY_LOG_OPTIONS, '--end-of-options', tip, '--', ...(scope ? [`:(literal)${scope}`] : [])], {
-    timeoutMs: 600_000, onChunk: chunk => {
+  const result = await hardenedGitStream(root, ['log', ...HISTORY_LOG_OPTIONS, ...(stdin === undefined ? [] : ['--stdin']), '--end-of-options', tip, '--',
+    ...(wholeScope && scope ? [`:(literal)${scope}`] : [])], {
+    stdin, timeoutMs: 600_000, onChunk: chunk => {
       for (const record of splitter.push(chunk)) {
         if (raw !== null) {
           const path = record.toString('utf8');
@@ -469,7 +480,7 @@ export async function readDirectionEvidence(engine: BrainEngine, input: { source
           WHERE id = ANY(string_to_array($1::text, ',')::int[])`, [wanted.slice(from, to).map(row => row.id).join(',')]);
         for (const row of rows) {
           const page = snapshotOf.get(row.page_id)!.page;
-          digests.set(String(row.id), digest(reconcileCanonical({ type: (row.type ?? page.type) as Page['type'], title: row.title ?? page.title, compiled_truth: row.compiled_truth,
+          digests.set(String(row.id), digest(contentCanonical({ type: (row.type ?? page.type) as Page['type'], title: row.title ?? page.title, compiled_truth: row.compiled_truth,
             timeline: row.timeline ?? '', frontmatter: json(row.frontmatter, {}) }, json<string[]>(row.tags, []))));
         }
         from = to;
@@ -526,7 +537,7 @@ export async function readDirectionEvidence(engine: BrainEngine, input: { source
       const state = (value: string | null) => stateOf(subject.id, value);
       const versions = rows.flatMap(row => read.digests.has(String(row.id)) ? [{ id: Number(row.id), digest: state(read.digests.get(String(row.id))!)! }] : []);
       const unread = read.gaps.has(subject.id) || rows.length >= EVIDENCE_DEPTH || versions.length < rows.length;
-      const decided = decideDirection(state(digest(reconcileCanonical(snapshot.page, snapshot.tags)))!, state(fileDigests.get(`${subject.id}:${subject.blob.oid}`) ?? null), versions,
+      const decided = decideDirection(state(digest(contentCanonical(snapshot.page, snapshot.tags)))!, state(fileDigests.get(`${subject.id}:${subject.blob.oid}`) ?? null), versions,
         list.map(entry => ({ oid: entry.oid, digest: state(fileDigests.get(`${subject.id}:${entry.oid}`) ?? null) })), { versions: unread, blobs: capped });
       out.set(subject.id, { ...decided, versions: versions.length, blobs: list.length, committed_at });
     }

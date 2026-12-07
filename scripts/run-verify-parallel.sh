@@ -83,6 +83,8 @@ CHECKS=(
   "check:orphan-modules"
   # agent contract v1 (A2): generated docs/guides/error-codes.md matches the registry
   "check:error-codes"
+  # internal/docs/designs/rust-engine/status.md matches the Rust member table and status-inputs.json
+  "check:rust-engine-status"
   # #5575 ENG-16: write-gate detector patterns are bounded and window-safe
   "check:write-gate-regex"
   # agent contract v1 scanner (B9): shrink-only per-rule baselines
@@ -122,9 +124,8 @@ CHECKS=(
   # D8: every DATABASE_URL-gated PostgreSQL arm outside test/e2e/ runs in a
   # named Postgres lane (TS AST).
   "check:postgres-lanes"
-  # C2: weight maps name only existing files; the unweighted share per lane
-  # warns (step summary) and fails only on the scheduled run.
-  "check:weight-coverage"
+  # GST-4937: generated CI shard-weight JSONs belong in CI cache/artifacts, not git.
+  "check:no-committed-shard-weights"
   # X1 (wave 9 lane A): every recipe model is priced or marked unpriced_models.
   "check:recipe-pricing"
   # ── light tail (sub-second greps; historical order) ──
@@ -142,9 +143,13 @@ CHECKS=(
   "check:system-of-record"
   "check:eval-glossary"
   "check:tool-catalog"
+  "check:cli-reference"
+  "check:tool-reference"
   "check:skills-manifest"
   # GBRA-225: skills.lock.history.json covers the lock and only grows.
   "check:skills-lock-history"
+  # G3: once skills/moved-skills.json names a destination, no unlisted skill folder.
+  "check:moved-skills"
   "check:no-pii-agent-voice"
   "check:synthetic-corpus-privacy"
   "check:operations-filter-bypass"
@@ -157,6 +162,7 @@ CHECKS=(
   "check:fixture-privacy"
   "check:source-scope-onboard"
   "check:getpage-scope"
+  "check:relative-dotdot"
   "check:origin-assignment"
   "check:no-double-retry"
   "check:batch-audit-site"
@@ -184,6 +190,9 @@ CHECKS=(
   # GBRA-130: per-item catches that test an error code against a list and
   # rethrow the rest only shrink; baseline scripts/item-allowlist-catches-baseline.tsv.
   "check:item-allowlist-catches"
+  # A catch that turns a failed read into an empty answer only falls; baseline
+  # scripts/silent-read-catches-baseline.tsv (rules: scripts/silent-read-rules.ts).
+  "check:silent-read-catches"
   # EO10 (refactor wave 1): engine-sql/ and schema-migrations/ never import
   # back up into the engine façades or migrate.ts (ESM TDZ cycles).
   "check:layering"
@@ -205,6 +214,11 @@ CHECKS=(
   # Goal (a) (refactor wave 1): engine SQL only shrinks; baseline
   # scripts/engine-sql-baseline.tsv.
   "check:engine-sql-ratchet"
+  # D6 (docs/designs/RUST_ENGINE.md): raw SQL outside the engines and two-way
+  # pglite/postgres branches only fall; baselines scripts/engine-raw-sql-baseline.tsv
+  # and scripts/engine-kind-branches-baseline.tsv.
+  "check:engine-raw-sql-ratchet"
+  "check:engine-kind-branches"
   # GBRA-248 W1: world reads in src/core (loadConfig, env, fs, module state,
   # spawn, process hooks) only fall; baseline scripts/core-world-reads-baseline.tsv.
   "check:core-world-reads"
@@ -220,6 +234,8 @@ CHECKS=(
   # CQ3 / EO17 (refactor wave 1): engine-sql splices only constant text, no
   # composed $n, no expanded IN lists.
   "check:engine-sql-dynamic"
+  # #9192: a migration that changes what the page revision trigger watches empties search until the rebuild.
+  "check:migration-projection"
   # GBRA-218: the remote-privacy relaxations are read only in private-visibility.ts.
   "check:remote-privacy-reads"
   # EO4 (refactor wave 1): RLS read brands stay unforgeable; brand factories
@@ -230,6 +246,7 @@ CHECKS=(
   "check:sync-run-state"
   "check:schema-migrations"
   "check:schema-fresh"
+  "check:pglite-fresh-schema"
   # W7 (refactor wave 1): workflow phrases the wave retired stay out of the
   # docs agents follow (CLAUDE.md, AGENTS.md, CONTRIBUTING.md, docs/, skills/).
   "check:retired-phrases"
@@ -241,8 +258,13 @@ CHECKS=(
   # A since: 'TBD' BEHAVIOR_CHANGES row never ships: refused on a stamped tree
   # (VERSION has a CHANGELOG header and differs from origin/master's) and on master.
   "check:behavior-since"
+  # Stable's promise (docs/STABILITY.md): a documented command, flag, MCP tool, config key or exit code the base has
+  # leaves only through a matured deprecations.d record; new behavior-changes.d rows carry kind:.
+  "check:public-surface"
   # CHANGELOG.md keeps every release heading origin/master has (a cut file is refused).
   "check:changelog-headings"
+  # README.md does not grow in line count on feature PRs without an explicit readme-edit opt-in.
+  "check:readme-append"
   "check:structural-manifest"
   # Every generated artifact's freshness in one place (GBRA-47 B8); its Fix
   # line is `bun run regen:all`, the same code path that regenerates them.

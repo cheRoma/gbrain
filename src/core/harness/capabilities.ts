@@ -6,9 +6,9 @@ import { TOKEN_TTL_MAX_SECONDS, TOKEN_TTL_MIN_SECONDS, normalizeGrantBrain, vali
 import { shellQuote } from '../mcp-registration.ts';
 import type { CatalogProvenance } from '../grants/profiles.ts';
 import type { Action, Notice } from '../agent-output.ts';
-import { EXECUTION_PREREQUISITES, requiresExplicitApproval } from '../ops/execution-prerequisites.ts';
+import { EXECUTION_PREREQUISITES, addedOnlyByName, requiresExplicitApproval } from '../ops/execution-prerequisites.ts';
 
-type GrantSurface = 'verbs' | 'starter' | 'full';
+type GrantSurface = 'verbs' | 'core' | 'starter' | 'full';
 
 /** Keep valid bindings implicit so a repair preview cannot replace unrelated
  * restrictions. Missing authority is an operator choice, never a default. */
@@ -66,8 +66,14 @@ export interface GrantGapInput {
   grantProjectionDegraded?: boolean;
   /** The client's own stored surface (`oauth_clients.surface`); null = none. */
   clientSurface: GrantSurface | null;
+  /** Who pinned `clientSurface` ('operator', 'install', 'self', etc.); null = none. */
+  clientSurfaceSetBy?: string | null;
+  /** Stored grant profile name (e.g. 'delegating-agent'); null = none. */
+  grantProfile?: string | null;
   /** The narrowest surface the server proves it applies to this grant; null = none proven. */
   serverSurface: GrantSurface | null;
+  /** Real transport ceiling (distinct from `serverSurface`, which can hold a DCR default); null = unspecified. */
+  surfaceCeiling?: GrantSurface | null;
   /** Operations a server publish gate disables; never counted as eligible. */
   disabled: ReadonlySet<string>;
 }
@@ -99,15 +105,27 @@ export interface GrantGaps {
 export interface GrantPrerequisite { operation: string; prerequisite: string; fix: string }
 
 export async function grantOperationGaps(input: GrantGapInput): Promise<GrantGaps> {
-  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface }] = await Promise.all([
+  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface, grantedCompatOpsForAuth }] = await Promise.all([
     import('../operations.ts'), import('../../mcp/surface.ts'),
   ]);
   const fence = { boundSlugPrefixes: input.boundSlugPrefixes, fenceProjectionDegraded: input.fenceProjectionDegraded, grantProjectionDegraded: input.grantProjectionDegraded };
-  const eligible = operations.filter(op => !op.localOnly && !input.disabled.has(op.name)
+  const named = new Set(input.allowedOperations ?? []);
+  const eligible = operations.filter(op => !op.localOnly && !input.disabled.has(op.name) && (!addedOnlyByName(op.name) || named.has(op.name))
     && operationScopesAllowed([...input.scopes], op) && opAllowedForBoundClient(fence, op));
+  const compatCeiling = input.surfaceCeiling !== undefined
+    ? (input.surfaceCeiling ?? undefined)
+    : (input.serverSurface ?? undefined);
+  const compatAuth = {
+    scopes: input.scopes,
+    allowedOperations: input.allowedOperations,
+    surface: input.clientSurface,
+    surfaceSetBy: input.clientSurfaceSetBy ?? null,
+    grantProfile: input.grantProfile ?? null,
+  };
   const outside = (surface: GrantSurface | null): string[] => {
     if (!surface || surface === 'full') return [];
-    const listed = new Set(filterOpsForSurface(eligible, surface).map(op => op.name));
+    const extraOps = grantedCompatOpsForAuth(compatAuth, surface, compatCeiling);
+    const listed = new Set(filterOpsForSurface(eligible, surface, undefined, extraOps).map(op => op.name));
     return eligible.filter(op => !listed.has(op.name)).map(op => op.name);
   };
   const snapshot = input.allowedOperations ? new Set(input.allowedOperations) : null;
@@ -283,7 +301,10 @@ export function grantBlockedNotice(d: GrantDiagnosis, opts: { refused: boolean }
   const reachable = d.blockers.filter(b => b.blocker !== 'scope');
   const scope = d.blockers.find(b => b.blocker === 'scope') as { missing_scopes: string[] } | undefined;
   const parts: string[] = [];
-  if (reachable.length && d.unreachable_count > 0) {
+  // GBRA-585: a snapshot whose left-out operations all existed when it was written is the owner's narrowing (a guest
+  // broker's --operations), so a call it can make carries no widen nudge; a refused call still says why.
+  const deliberate = d.grant_age.state === 'provenance_recorded' && d.grant_age.predates_count === 0 && reachable.every(b => b.blocker === 'operation_snapshot');
+  if (reachable.length && d.unreachable_count > 0 && (opts.refused || !deliberate)) {
     const n = d.unreachable_count;
     const age = 'statement' in d.grant_age ? ` ${d.grant_age.statement}` : '';
     parts.push(`This connection's grant cannot call ${n} operation${n === 1 ? '' : 's'} its scopes allow, blocked by ${reachable.map(blockerPhrase).join(' and by ')} (counted per blocker; an operation can sit behind more than one).${age}`
@@ -316,7 +337,9 @@ export async function resolveGrantDiagnosis(auth: AuthInfo, engine: BrainEngine,
   const gaps = await grantOperationGaps({
     scopes: auth.scopes, allowedOperations, boundSlugPrefixes: auth.boundSlugPrefixes,
     fenceProjectionDegraded: auth.fenceProjectionDegraded, grantProjectionDegraded: auth.grantProjectionDegraded,
-    clientSurface, serverSurface, disabled: opts.disabled ?? await disabledOpsForPublishGates(engine, config),
+    clientSurface, clientSurfaceSetBy: auth.surfaceSetBy ?? null, grantProfile: auth.grantProfile ?? null,
+    serverSurface, surfaceCeiling: opts.surfaceCeiling ?? null,
+    disabled: opts.disabled ?? await disabledOpsForPublishGates(engine, config),
   });
   const principal = auth.principal;
   const provenance = principal?.kind === 'oauth_client' && allowedOperations && gaps.snapshotExcluded.length
@@ -333,13 +356,15 @@ export async function resolveGrantDiagnosis(auth: AuthInfo, engine: BrainEngine,
 /** Same filters as dispatch/tool advertisement, evaluated once per discovery
  * request. Imports stay lazy because whoami lives in the operation registry. */
 export async function resolveAuthCapabilities(auth: AuthInfo, engine: BrainEngine, config: GBrainConfig, opts: { surfaceCeiling?: GrantSurface } = {}) {
-  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface, isMcpSurface }, { disabledOpsForPublishGates }, { grantCatalog }] = await Promise.all([
+  const [{ operations, opAllowedForBoundClient }, { filterOpsForSurface, grantedCompatOpsForAuth, isMcpSurface, surfaceWiderThan }, { disabledOpsForPublishGates }, { grantCatalog }] = await Promise.all([
     import('../operations.ts'), import('../../mcp/surface.ts'), import('../../mcp/publish-gates.ts'), import('../grants/profiles.ts'),
   ]);
+  const ceiling = isMcpSurface(opts.surfaceCeiling) ? opts.surfaceCeiling : undefined;
   const selected = auth.effectiveSurface ?? auth.surface;
-  const surface = isMcpSurface(selected) ? selected : 'full';
+  const rawSurface = isMcpSurface(selected) ? selected : (ceiling ?? 'full');
+  const surface = ceiling && surfaceWiderThan(rawSurface, ceiling) ? ceiling : rawSurface;
   const disabled = await disabledOpsForPublishGates(engine, config);
-  const visibleOperations = filterOpsForSurface(operations.filter(op => !op.localOnly), surface).filter(op =>
+  const visibleOperations = filterOpsForSurface(operations.filter(op => !op.localOnly), surface, undefined, grantedCompatOpsForAuth(auth, surface, ceiling)).filter(op =>
     operationScopesAllowed(auth.scopes, op)
     && opAllowedForBoundClient(auth, op) && !disabled.has(op.name)).map(op => op.name);
   // F2: config-plane readiness in the HTTP view (probed entries are host posture, never sent over HTTP).

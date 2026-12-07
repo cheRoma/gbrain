@@ -15,7 +15,8 @@
  *   - with --transcripts, a one-shot import of exported call transcripts (.txt, .md) as company/calls/<date>-<title>
  *     pages in the company source (gbrain import --calls: credentials redacted, keyword-only, each file once), and a
  *     line naming who can read them, read from gbrain access who-can-read; the pages carry no readers of their own;
- *   - me/facts and company/facts carry type: facts, and the block tells the agent to quote only their dated lines;
+ *   - me/facts and company/facts carry type: facts and claims: allowed (check_claims reads them), and the block tells
+ *     the agent to quote only their dated lines and to check a draft's numbers with check_claims;
  *   - one line saying what the conversation archive is doing on this brain (on, off or offered), read from doctor;
  *   - a managed layout block beside the brain-first block, telling the agent which pages to read and to quote
  *     facts and numbers only from the facts pages. `--shape none` removes the block and keeps the pages;
@@ -29,15 +30,20 @@
  */
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, posix, resolve, win32 } from 'node:path';
 import type { Decision, Notice } from '../core/agent-output.ts';
 import { gbrainPath } from '../core/config.ts';
+import { resolveBrainId } from '../core/brain-resolver.ts';
+import { getCliOptions, setCliOptions } from '../core/cli-options.ts';
+import { COMPANY_FIRST_ADD_ARGS } from '../core/setup/company-source.ts';
 import { probeBlock, removeBlock, spliceBlock, type BlockMarkers } from '../core/managed-block.ts';
 import { writeUnlessChanged } from '../core/setup/brain-first.ts';
 import { bunSpawnSync } from '../core/spawn.ts';
 import { readLine } from '../core/interaction.ts';
+import { templateLines, type TemplateResult } from './household-template.ts';
+import { teamBlocked, teamLines, type TeamResult } from './access-team.ts';
 
-export type BrainShape = 'personal' | 'company' | 'both' | 'none';
+export type BrainShape = 'personal' | 'company' | 'both' | 'household' | 'none';
 
 export interface LayoutFlags {
   brain?: BrainShape;
@@ -49,11 +55,15 @@ export interface LayoutFlags {
   transcripts?: string | null;
   /** --team: the company part belongs on a shared brain, so setup prints the route and creates nothing for it. */
   team?: boolean;
+  /** H2, --shape household: --household-members and the owner the template names when none is set. */
+  household?: { members?: string; owner?: string };
+  /** O1 v1, --template team: the team template's roster (access-team.ts) and the owner it names when none is set. */
+  teamTemplate?: { members: string; groups?: string; owner?: string; ownerKey?: boolean };
   dryRun: boolean;
 }
 
 export const IMPORT_INLINE_MAX = 500;
-export const LAYOUT_VERSION = 3;
+export const LAYOUT_VERSION = 4;
 export const LAYOUT_BEGIN = '<!-- gbrain:brain-layout:begin -->';
 export const LAYOUT_END = '<!-- gbrain:brain-layout:end -->';
 export const COMPANY_SOURCE = 'company';
@@ -71,7 +81,7 @@ export const setupArgv = (harness: string, scope: LayoutScope = 'user', source: 
 
 const markers = (harness: string, scope: LayoutScope, source: string | null, shape: BrainShape): BlockMarkers => ({ begin: LAYOUT_BEGIN, end: LAYOUT_END, label: 'brain-layout', rerun: [...setupArgv(harness, scope, source), '--shape', shape === 'none' ? 'personal' : shape].join(' ') });
 
-export interface StarterPage { slug: string; title: string; body: string; type?: string }
+export interface StarterPage { slug: string; title: string; body: string; type?: string; claims?: 'allowed' }
 
 /** The personal starter pages: empty forms with one marked example line each. */
 export const PERSONAL_PAGES: readonly StarterPage[] = [
@@ -79,6 +89,7 @@ export const PERSONAL_PAGES: readonly StarterPage[] = [
     slug: 'me/facts',
     title: 'Facts about me',
     type: 'facts',
+    claims: 'allowed',
     body: 'True things about me that agents may say. One dated line per fact, with where it came from. '
       + 'Never overwrite a line: when something changes, add a new dated line.\n\n'
       + '- Example (delete me): 2026-01-01: I live in example-city. Source: I said so.',
@@ -105,6 +116,7 @@ export const COMPANY_PAGES: readonly StarterPage[] = [
     slug: 'company/facts',
     title: 'Company facts',
     type: 'facts',
+    claims: 'allowed',
     body: 'Numbers and facts agents may quote. One line each, with a date and where it came from. '
       + 'Never overwrite a line: when a number changes, add a new dated line.\n\n'
       + '- Example (delete me): 2026-01-01: 12 paying customers. Source: billing export.',
@@ -143,7 +155,7 @@ export const COMPANY_PAGES: readonly StarterPage[] = [
 ];
 
 export function renderStarterPage(p: StarterPage): string {
-  return `---\ntitle: ${p.title}\n${p.type ? `type: ${p.type}\n` : ''}status: stub\n---\n# ${p.title}\n\n${p.body}\n\n`
+  return `---\ntitle: ${p.title}\n${p.type ? `type: ${p.type}\n` : ''}${p.claims ? `claims: ${p.claims}\n` : ''}status: stub\n---\n# ${p.title}\n\n${p.body}\n\n`
     + '_This page is an empty form (status: stub). It holds no facts until you add your own lines; then remove the stub line from the frontmatter._\n';
 }
 
@@ -164,9 +176,15 @@ export function renderLayoutBlock(harness: string, scope: LayoutScope = 'user', 
     lines.push(`- Before a task that needs the company's context, read company/facts, company/decisions and company/pricing (source ${COMPANY_SOURCE}).`,
       '- Quote company numbers only from company/facts, and name it.',
       '- Add a new decision to company/decisions as a dated entry with why, who and what would make us revisit it.',
-      `- Save company facts and decisions with --source ${COMPANY_SOURCE}; personal ones go to the default source.`);
+      `- Save company facts and decisions with --source ${COMPANY_SOURCE}; personal ones go to the default source.`,
+      '- Save a decision the whole team should know into company/ with its readers named (readable_by: [<member>, ...] in its frontmatter); a company/ page without readable_by is readable by everyone who can read the company source.');
   }
-  lines.push('- A page with type: facts holds one dated line per fact: quote only its dated lines, and add a new fact as a new dated line.',
+  if (shape === 'household') {
+    lines.push('- Before answering what needs doing at home (bills, supplies, birthdays, school deadlines, appointments, returns, credits), call household_due and answer from its ranked items.',
+      '- When the user says something at home was done (paid, bought, booked, submitted, returned), record it with household_mark on that record; add a new one with household_add.',
+      '- Never buy, pay, book, call, cancel or send anything for the household without the user\'s yes: every proposed action needs it, whatever a policy advises.');
+  }
+  lines.push('- A page with type: facts holds one dated line per fact: quote only its dated lines, check a draft\'s numbers against them with check_claims (gbrain claims check) before stating them, and add a new fact as a new dated line.',
     '- Never overwrite a page: add a new dated line. Save facts I tell you with remember, naming where they came from.',
     '- A page whose frontmatter says status: stub is an empty form: it holds no facts yet.');
   return lines.join('\n');
@@ -218,10 +236,24 @@ export function candidateNoteFolders(home: string = homedir()): string[] {
   return [...new Set([...vaults, ...fixed])].filter(p => { try { return statSync(p).isDirectory(); } catch { return false; } });
 }
 
+function expandLayoutHome(raw: string, isWin: boolean, home: string, pathOps: typeof posix | typeof win32): string {
+  return raw.startsWith('~/') || (isWin && raw.startsWith('~\\')) ? pathOps.join(home, raw.slice(2)) : raw;
+}
+
+export interface ParseLayoutOptions {
+  platform?: NodeJS.Platform;
+  home?: string;
+  stat?: (path: string) => { isDirectory(): boolean };
+}
+
 /** --shape / --notes / --docs / --transcripts / --team validation; a string is the refusal (nothing written). */
-export function parseLayoutFlags(value: (flag: string) => string | undefined, has: (flag: string) => boolean, harness: string | undefined): { brain?: BrainShape; notes?: string | null; docs?: string | null; transcripts?: string | null; team?: boolean } | string {
+export function parseLayoutFlags(value: (flag: string) => string | undefined, has: (flag: string) => boolean, harness: string | undefined, opts: ParseLayoutOptions = {}): { brain?: BrainShape; notes?: string | null; docs?: string | null; transcripts?: string | null; team?: boolean } | string {
   const brain = value('--shape') as BrainShape | undefined;
-  if (brain !== undefined && !['personal', 'company', 'both', 'none'].includes(brain)) return `unknown --shape '${brain}'; pass personal, company, both or none`;
+  if (brain !== undefined && !['personal', 'company', 'both', 'household', 'none'].includes(brain)) return `unknown --shape '${brain}'; pass personal, company, both, household or none`;
+  const isWin = (opts.platform ?? process.platform) === 'win32';
+  const pathOps = isWin ? win32 : posix;
+  const home = opts.home ?? homedir();
+  const stat = opts.stat ?? statSync;
   const out: { brain?: BrainShape; notes?: string | null; docs?: string | null; transcripts?: string | null; team?: boolean } = brain ? { brain } : {};
   const folders = [['--notes', 'notes', hasPersonal, 'personal or both'], ['--docs', 'docs', hasCompany, 'company or both'], ['--transcripts', 'transcripts', hasCompany, 'company or both']] as const;
   for (const [flag, key, needs, shapes] of folders) {
@@ -229,11 +261,11 @@ export function parseLayoutFlags(value: (flag: string) => string | undefined, ha
     if (raw === undefined) continue;
     if (!needs(brain)) return `${flag} needs --shape ${shapes}`;
     if (raw === 'none') { out[key] = null; continue; }
-    const abs = raw.startsWith('~/') ? join(homedir(), raw.slice(2)) : raw;
-    if (!abs.startsWith('/')) return `${flag} needs an absolute path (or ~/...)`;
-    try { if (!statSync(abs).isDirectory()) return `${flag} ${raw} is not a folder`; } catch { return `${flag} ${raw} does not exist`; }
+    const abs = expandLayoutHome(raw, isWin, home, pathOps);
+    if (!pathOps.isAbsolute(abs)) return `${flag} needs an absolute path (or ~/...)`;
+    try { if (!stat(abs).isDirectory()) return `${flag} ${raw} is not a folder`; } catch { return `${flag} ${raw} does not exist`; }
     if (has('--remove')) return `${flag} and --remove do not go together`;
-    out[key] = resolve(abs);
+    out[key] = pathOps.resolve(abs);
   }
   if (has('--team') && has('--solo')) return '--team and --solo do not go together';
   if ((has('--team') || has('--solo')) && !hasCompany(brain)) return '--team and --solo need --shape company or both';
@@ -257,6 +289,10 @@ export interface TranscriptsOutcome extends ImportOutcome {
   readers?: { members: 'every_source_reader' | string[] | null; serves: 'one' | 'several' | null; detail: string };
   /** What can send call text off this machine, from doctor's auto_chronicle and extract_atoms_backlog checks. */
   egress?: { leaves: boolean | null; detail: string };
+  /** GST-2904: each call the import kept to the owner and its attendees, with the names it could not match. */
+  calls?: Array<{ slug: string; readers: string[]; unmatched: string[] }>;
+  /** GST-2904: why the import kept new calls open to the source's readers (the calls_not_scoped notice), and its fix. */
+  not_scoped?: { reason: string; why: string; command: string | null };
 }
 
 export interface LayoutOutcome {
@@ -271,12 +307,40 @@ export interface LayoutOutcome {
   next_question: string | null;
   /** What the conversation archive is doing on this brain, read from doctor's transcript_archive_freshness check. */
   archive: { state: 'on' | 'off' | 'offered' | 'unknown'; detail: string } | null;
+  /** H2, --shape household: the household template's result (gbrain household template), or why it did not run. */
+  household?: { result: TemplateResult | null; argv: string[]; detail?: string };
+  /** O1 v1, --template team: the team template's result (gbrain access team), or why it did not run. */
+  team?: { result: TeamResult | null; argv: string[]; detail?: string };
 }
 
-/** A gbrain child; `source` pins it to one source through GBRAIN_SOURCE (null: the caller's environment as it is). */
+/**
+ * GST-4043: setup's gbrain children open the brain setup was run against: an explicit --brain, or the brain the
+ * registration pins (pinSetupBrain), is forwarded as GBRAIN_BRAIN_ID (which they inherit as it is), else they resolve it
+ * from the working directory as the harness does.
+ */
+export const chosenBrainEnv = (): { GBRAIN_BRAIN_ID?: string } => { const brain = getCliOptions().brain; return brain ? { GBRAIN_BRAIN_ID: brain } : {}; };
+
+/**
+ * GST-4069: the brain a Claude Code or Codex registration pins with GBRAIN_BRAIN_ID, so its sessions open the brain this
+ * run set up wherever they start: --brain or GBRAIN_BRAIN_ID, else the brain an earlier setup pinned (`prior`), else,
+ * when the run labels people or binds the entry to a member (`labels`), the brain setup resolves here. It becomes this
+ * run's --brain, so every child opens it too. Null leaves the brain to the session's directory, as before.
+ */
+export function pinSetupBrain(prior: string | undefined, labels: boolean): string | null {
+  const chosen = getCliOptions().brain ?? (process.env.GBRAIN_BRAIN_ID || prior || null);
+  if (!chosen && !labels) return null;
+  const brain = resolveBrainId(chosen);
+  setCliOptions({ ...getCliOptions(), brain });
+  return brain;
+}
+
+/** The --shape (and --team) of this run, for a printed setup re-run that has to keep them. */
+export const shapeArgv = (shape: BrainShape | undefined, team: boolean): string[] => [...(shape ? ['--shape', shape] : []), ...(team ? ['--team'] : [])];
+
+/** A gbrain child on the brain setup was run against (chosenBrainEnv), as the labelling children; `source` pins it to one source through GBRAIN_SOURCE (null: the caller's environment as it is). */
 type Run = (argv: string[], stdin?: string, source?: string | null) => { code: number; stdout: string; stderr: string };
 const run: Run = (argv, stdin, source) => {
-  const env = source ? { ...process.env, GBRAIN_SOURCE: source } : process.env;
+  const env = { ...process.env, ...chosenBrainEnv(), ...(source ? { GBRAIN_SOURCE: source } : {}) };
   const child = bunSpawnSync(argv, { stdin: stdin === undefined ? 'ignore' : new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe', env });
   return { code: child.exitCode ?? 1, stdout: child.stdout?.toString() ?? '', stderr: child.stderr?.toString() ?? '' };
 };
@@ -311,10 +375,17 @@ function writePages(exec: Run, launcher: string, pages: readonly StarterPage[], 
   });
 }
 
+/** Why a requested import folder cannot be read (the import would find nothing in it), or null. */
+function unreadableFolder(dir: string): string | null {
+  try { readdirSync(dir); return null; } catch (e) { return `cannot read ${dir}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`; }
+}
+
 /** One read-only import of `dir` into `source`, deferred to the agent above IMPORT_INLINE_MAX; returns the first file's title to search for. */
 function importFolder(exec: Run, launcher: string, dir: string, source: string | null, dryRun: boolean): { outcome: ImportOutcome; title: string | null } {
-  const { count, first } = countNotes(dir);
   const argv = ['gbrain', 'import', dir, '--no-embed', ...(source ? ['--source', source] : [])];
+  const unreadable = unreadableFolder(dir);
+  if (unreadable) return { outcome: { dir, files: 0, action: 'failed', argv, detail: unreadable }, title: null };
+  const { count, first } = countNotes(dir);
   if (count > IMPORT_INLINE_MAX) return { outcome: { dir, files: count, action: 'deferred', argv, detail: `more than ${IMPORT_INLINE_MAX} markdown files; run the import as its own step` }, title: null };
   if (dryRun) return { outcome: { dir, files: count, action: 'imported', argv, detail: 'would import (read only)' }, title: null };
   const imp = exec([launcher, 'import', dir, '--no-embed', '--json'], undefined, source);
@@ -323,6 +394,12 @@ function importFolder(exec: Run, launcher: string, dir: string, source: string |
 }
 
 /** Who can read the call pages, from gbrain access who-can-read on one of them and gbrain access serves; read only. */
+const servesSeveralClause = (enabled: string[]): string => `this brain serves several people: ${enabled.join(', ') || 'none enabled'}`;
+
+/** GBRA-585 A: the call readers once this run's regrant gave the member keys setup minted the company source. */
+export const mintedKeysReadCalls = (enabled: string[]): string =>
+  `every member key gbrain setup minted, and other keys only when their grant names source ${COMPANY_SOURCE} or it is in default search (${servesSeveralClause(enabled)})`;
+
 function readersOf(exec: Run, launcher: string, slug: string): NonNullable<TranscriptsOutcome['readers']> {
   const unknown = { members: null, serves: null, detail: `unknown; run gbrain access who-can-read ${slug} --source ${COMPANY_SOURCE}` };
   let page: { readers: string[] | null; members: 'every_source_reader' | string[] } | undefined;
@@ -330,30 +407,42 @@ function readersOf(exec: Run, launcher: string, slug: string): NonNullable<Trans
   try { page = (JSON.parse(exec([launcher, 'access', 'who-can-read', slug, '--source', COMPANY_SOURCE, '--json'], undefined, null).stdout) as { pages?: Array<NonNullable<typeof page>> }).pages?.[0]; } catch { return unknown; }
   try { serves = JSON.parse(exec([launcher, 'access', 'serves', '--json', '--no-open-pages'], undefined, null).stdout) as typeof serves; } catch { /* the serves clause is left out */ }
   if (!page) return unknown;
-  const who = serves.serves === 'several' ? `this brain serves several people: ${(serves.enabled_members ?? []).join(', ') || 'none enabled'}`
-    : serves.serves === 'one' ? 'this brain serves one person' : null;
+  const several = serves.serves === 'several';
+  const who = several ? servesSeveralClause(serves.enabled_members ?? []) : serves.serves === 'one' ? 'this brain serves one person' : null;
   const members = page.members;
   const clauses = [...(members === 'every_source_reader' ? [] : [`access rules on source ${COMPANY_SOURCE} cover ${CALLS_PREFIX}/`]), ...(who ? [who] : [])];
+  if (members === 'every_source_reader' && several) {
+    return { members, serves: 'several', detail: `no member key setup minted reads them yet: source ${COMPANY_SOURCE} is not federated and is not on those keys' source lists. `
+      + `Run gbrain setup again with --serves several to give them ${COMPANY_SOURCE}, or gbrain sources federate ${COMPANY_SOURCE} for keys with no source list; either way every member then reads every page in it, every call included; `
+      + `${CALLS_PREFIX}/ pages carry no readers of their own (gbrain access who-can-read ${slug} --source ${COMPANY_SOURCE}) (${who})` };
+  }
   const detail = `${members === 'every_source_reader' ? `everyone who can read source ${COMPANY_SOURCE}` : `${members.join(', ') || 'no member'} only`}${clauses.length ? ` (${clauses.join('; ')})` : ''}`;
   return { members, serves: serves.serves ?? null, detail };
 }
 
 /** One read-only import of a call-transcript folder into the company source, deferred to the agent above IMPORT_INLINE_MAX files. */
 function importCalls(exec: Run, launcher: string, dir: string, dryRun: boolean): TranscriptsOutcome {
-  const { count } = countNotes(dir, IMPORT_INLINE_MAX, CALL_FILES);
   const args = ['import', dir, '--calls', '--prefix', CALLS_PREFIX, '--no-embed'];
   const argv = ['gbrain', ...args, '--source', COMPANY_SOURCE];
+  const unreadable = unreadableFolder(dir);
+  if (unreadable) return { dir, files: 0, action: 'failed', argv, detail: unreadable };
+  const { count } = countNotes(dir, IMPORT_INLINE_MAX, CALL_FILES);
   if (count > IMPORT_INLINE_MAX) return { dir, files: count, action: 'deferred', argv, detail: `more than ${IMPORT_INLINE_MAX} call files; run the import as its own step` };
   if (dryRun) return { dir, files: count, action: 'imported', argv, detail: 'would import (read only)' };
   const imp = exec([launcher, ...args, '--json'], undefined, COMPANY_SOURCE);
-  let doc: { imported?: number; unchanged?: number; kept?: number; errors?: number; redactions?: number; pages?: Array<{ slug: string; status: string; error?: string }> };
+  let doc: { imported?: number; unchanged?: number; kept?: number; errors?: number; redactions?: number; notices?: Array<{ code: string; why: string; fix?: { argv?: string[] } }>;
+    pages?: Array<{ slug: string; status: string; error?: string; scoped?: boolean; reason?: string; readers?: string[] | null; unmatched?: string[] }> };
   try { doc = JSON.parse(imp.stdout) as typeof doc; } catch { return { dir, files: count, action: 'failed', argv, detail: lastLine(imp.stderr || imp.stdout) }; }
   const landed = (doc.pages ?? []).filter(p => p.status !== 'error');
   const failed = (doc.pages ?? []).find(p => p.status === 'error');
   const counts = { imported: doc.imported ?? 0, unchanged: doc.unchanged ?? 0, kept: doc.kept ?? 0, redactions: doc.redactions ?? 0 };
   if (!landed.length && (failed || imp.code !== 0)) return { dir, files: count, action: 'failed', argv, ...counts, detail: failed?.error ?? lastLine(imp.stderr) };
+  const calls = landed.filter(p => p.scoped && p.readers?.length).map(p => ({ slug: p.slug, readers: p.readers!, unmatched: p.unmatched ?? [] }));
+  const open = doc.notices?.find(n => n.code === 'calls_not_scoped');
+  const reason = landed.find(p => p.scoped === false && p.reason)?.reason;
   return { dir, files: count, action: 'imported', argv, ...counts, ...(failed ? { detail: `${doc.errors} file(s) not imported: ${failed.error}` } : {}),
-    ...(landed[0] ? { readers: readersOf(exec, launcher, landed[0].slug) } : {}) };
+    ...(calls.length ? { calls } : landed[0] ? { readers: readersOf(exec, launcher, landed[0].slug) } : {}),
+    ...(open ? { not_scoped: { reason: reason ?? 'unknown', why: open.why, command: open.fix?.argv?.length ? open.fix.argv.join(' ') : null } } : {}) };
 }
 
 type DoctorChecks = Array<{ name: string; details?: Record<string, unknown> }>;
@@ -382,8 +471,9 @@ function archiveState(exec: Run, launcher: string, calls: TranscriptsOutcome | n
   let checks: DoctorChecks = [];
   try { checks = (JSON.parse(out.stdout) as { checks?: DoctorChecks }).checks ?? []; } catch { /* unknown below */ }
   if (calls) calls.egress = callEgress(checks);
-  const details = checks.find(c => c.name === 'transcript_archive_freshness')?.details as { enabled?: boolean; offered?: boolean } | undefined;
+  const details = checks.find(c => c.name === 'transcript_archive_freshness')?.details as { enabled?: boolean; offered?: boolean; serves_several?: boolean; reason?: string } | undefined;
   if (!details) return { state: 'unknown', detail: 'could not be read; gbrain transcripts archive status shows it' };
+  if (details.enabled && details.serves_several && details.reason) return { state: 'on', detail: `${details.reason}. Your agent conversations are kept, redacted, under conversations/; call transcripts are separate (gbrain transcripts archive off turns it off)` };
   if (details.enabled) return { state: 'on', detail: 'on: your agent conversations are kept, redacted, under conversations/; call transcripts are separate (gbrain transcripts archive off turns it off)' };
   if (details.offered) return { state: 'offered', detail: 'offered, not on: this brain may serve more than one person (gbrain transcripts archive on turns it on)' };
   return { state: 'off', detail: 'off (gbrain transcripts archive on turns it on)' };
@@ -396,7 +486,7 @@ function searchFinds(exec: Run, launcher: string, title: string, source: string 
 }
 
 /** The company source: kept when it exists, else added on a gbrain-owned folder beside the default source's content root. */
-function ensureCompanySource(exec: Run, launcher: string, dryRun: boolean): NonNullable<LayoutOutcome['company']> {
+function ensureCompanySource(exec: Run, launcher: string, dryRun: boolean, federation: string[] = []): NonNullable<LayoutOutcome['company']> {
   const failed = (detail: string) => ({ source: COMPANY_SOURCE, action: 'failed' as const, federated: null, root: null, detail });
   const listed = exec([launcher, 'sources', 'list', '--json'], undefined, null);
   let sources: Array<{ id: string; local_path: string | null; federated: boolean }> = [];
@@ -409,12 +499,20 @@ function ensureCompanySource(exec: Run, launcher: string, dryRun: boolean): NonN
   const st = lstatSync(root, { throwIfNoEntry: false });
   if (st && (!st.isDirectory() || readdirSync(root).length > 0)) return failed(`${root} already exists and is not an empty folder; move it or add a folder yourself with gbrain sources add ${COMPANY_SOURCE} --path <folder>`);
   mkdirSync(root, { recursive: true });
-  const add = exec([launcher, 'sources', 'add', COMPANY_SOURCE, '--path', root, '--json'], undefined, null);
+  const add = exec([launcher, 'sources', 'add', COMPANY_SOURCE, '--path', root, ...federation, '--json'], undefined, null);
   if (add.code !== 0) return failed(lastLine(add.stderr || add.stdout));
   let federated = false;
   try { const doc = JSON.parse(add.stdout) as { federated?: unknown; config?: { federated?: unknown } }; federated = doc.federated === true || doc.config?.federated === true; } catch { /* unreadable: not federated */ }
   return { source: COMPANY_SOURCE, action: 'created', federated, root };
 }
+
+/**
+ * GST-4043: setup labels the people before the layout step runs, so a --shape company run whose members are labelled
+ * in source company (its pinned source) adds that source first. The brain still serves one person then, so the source
+ * is added --no-federated: a one-person brain's default would put company pages in default search.
+ */
+export const labelsInCompany = (shape: BrainShape | undefined, team: boolean, source: string | undefined): boolean => source === COMPANY_SOURCE && !team && hasCompany(shape);
+export const companySourceFirst = (launcher: string, dryRun: boolean): NonNullable<LayoutOutcome['company']> => ensureCompanySource(run, launcher, dryRun, [...COMPANY_FIRST_ADD_ARGS]);
 
 /**
  * The layout for this run. `instructionsPath` is the file the brain-first block lives in (null when the harness has
@@ -432,10 +530,16 @@ export function applyBrainLayout(opts: { harness: string; scope?: LayoutScope; s
   const block = opts.instructionsDeclined ? (removed?.action === 'skip' ? null : removed)
     : written && written !== 'none' ? syncLayoutBlock(opts.instructionsPath, harness, scope, source, written, flags.dryRun)
     : flags.brain === 'none' ? syncLayoutBlock(opts.instructionsPath, harness, scope, source, 'none', flags.dryRun) : null;
+  if (flags.teamTemplate) return { ...empty('none', block), team: runTeamTemplate(opts.run ?? run, launcher, source, flags) };
   if (!flags.brain) return block && opts.instructionsDeclined ? empty('none', block) : null;
   const exec = opts.run ?? run;
   const outcome = empty(flags.brain, block);
   if (flags.brain === 'none') return outcome;
+  if (flags.brain === 'household') {
+    outcome.household = runHouseholdTemplate(exec, launcher, harness, source, flags);
+    if (!flags.dryRun && outcome.household.result?.applied && !outcome.household.result.error) outcome.next_question = 'In a new session, ask: "what needs doing at home this week?"';
+    return outcome;
+  }
 
   if (hasPersonal(flags.brain)) {
     outcome.pages.push(...writePages(exec, launcher, PERSONAL_PAGES, source, flags.dryRun));
@@ -458,6 +562,11 @@ export function applyBrainLayout(opts: { harness: string; scope?: LayoutScope; s
     } else {
       const company = outcome.company = ensureCompanySource(exec, launcher, flags.dryRun);
       if (company.action === 'failed' && !opts.instructionsDeclined) outcome.block = syncLayoutBlock(opts.instructionsPath, harness, scope, source, blockShape(flags.brain, true), flags.dryRun);
+      if (company.action === 'failed') {
+        const detail = `not run: the ${COMPANY_SOURCE} source could not be set up (${company.detail ?? 'unknown error'})`;
+        if (flags.docs) outcome.docs = { dir: flags.docs, files: 0, action: 'failed', argv: ['gbrain', 'import', flags.docs, '--no-embed', '--source', COMPANY_SOURCE], detail };
+        if (flags.transcripts) outcome.transcripts = { dir: flags.transcripts, files: 0, action: 'failed', argv: ['gbrain', 'import', flags.transcripts, '--calls', '--prefix', CALLS_PREFIX, '--no-embed', '--source', COMPANY_SOURCE], detail };
+      }
       if (company.action !== 'failed') {
         outcome.pages.push(...writePages(exec, launcher, COMPANY_PAGES, COMPANY_SOURCE, flags.dryRun));
         if (flags.docs) {
@@ -500,11 +609,43 @@ function lastLine(text: string): string {
   return text.trim().split('\n').filter(Boolean).at(-1)?.slice(0, 300) ?? 'no output';
 }
 
+/**
+ * H2: the household template as a child of the launcher (setup stays engine-free): a preview on a dry run, applied
+ * with --yes. A brain that does not exist yet previews nothing; the --yes run creates it first.
+ */
+function runHouseholdTemplate(exec: Run, launcher: string, harness: string, source: string | null, flags: LayoutFlags): NonNullable<LayoutOutcome['household']> {
+  const h = flags.household ?? {};
+  const args = ['household', 'template', '--harness', harness, ...(source ? ['--source', source] : []), ...(h.members !== undefined ? ['--household-members', h.members] : []),
+    ...(h.owner ? ['--owner', h.owner] : []), ...(flags.dryRun ? [] : ['--yes'])];
+  const argv = ['gbrain', ...args];
+  const child = exec([launcher, ...args, '--json']);
+  try {
+    const result = JSON.parse(child.stdout) as TemplateResult;
+    if (result.template === 'household') return { result, argv };
+  } catch { /* not a result document */ }
+  return { result: null, argv, detail: flags.dryRun ? `no preview: ${lastLine(child.stderr || child.stdout)} (with --yes setup creates the brain first)` : lastLine(child.stderr || child.stdout) };
+}
+
+/** O1 v1: the team template as a child of the launcher, like the household one: a preview on a dry run, applied with --yes. */
+function runTeamTemplate(exec: Run, launcher: string, source: string | null, flags: LayoutFlags): NonNullable<LayoutOutcome['team']> {
+  const t = flags.teamTemplate!;
+  const args = ['access', 'team', '--members', t.members, ...(t.groups ? ['--groups', t.groups] : []), ...(t.owner ? ['--owner', t.owner] : []), ...(source ? ['--source', source] : []), ...(t.ownerKey ? ['--owner-key'] : []), ...(flags.dryRun ? [] : ['--yes'])];
+  const argv = ['gbrain', ...args];
+  const child = exec([launcher, ...args, '--json']);
+  try {
+    const result = JSON.parse(child.stdout) as TeamResult;
+    if (result.template === 'team') return { result, argv };
+  } catch { /* not a result document */ }
+  return { result: null, argv, detail: flags.dryRun ? `no preview: ${lastLine(child.stderr || child.stdout)} (with --yes setup creates the brain first)` : lastLine(child.stderr || child.stdout) };
+}
+
 /** Lines for the human report. */
 export function describeLayout(o: LayoutOutcome, dryRun: boolean): string[] {
+  if (o.team) return o.team.result ? teamLines(o.team.result) : [`Team template not run: ${o.team.detail ?? 'unknown error'} (${o.team.argv.join(' ')})`];
   const would = dryRun ? 'would ' : '';
   const lines = [`Brain layout: ${o.shape}`];
   if (o.block) lines.push(`  instructions  ${o.block.detail}`);
+  if (o.household) lines.push(...(o.household.result ? templateLines(o.household.result).map(l => `  ${l}`) : [`  household  not run: ${o.household.detail ?? 'unknown error'} (${o.household.argv.join(' ')})`]));
   if (o.company) {
     const c = o.company;
     lines.push(c.action === 'team' ? `  company  team: ${c.detail}`
@@ -520,6 +661,14 @@ export function describeLayout(o: LayoutOutcome, dryRun: boolean): string[] {
     lines.push(t.action !== 'imported' ? `  calls    ${t.action}: ${t.detail ?? ''} (${t.argv.join(' ')})`
       : `  calls    ${would}import ${t.files} call file(s) from ${t.dir} as ${CALLS_PREFIX}/<date>-<title> (read only, credentials redacted)`
         + (t.imported === undefined ? '' : `: ${t.imported} new, ${t.unchanged} unchanged, ${t.kept} kept, ${t.redactions} credential(s) redacted${t.detail ? `; ${t.detail}` : ''}`));
+    if (t.calls) {
+      lines.push('           each kept to the people on it (the owner reads every call):');
+      for (const c of t.calls) {
+        lines.push(`             ${c.slug}  ${c.readers.join(', ')}${c.readers.length === 1 && !c.unmatched.length ? ' (no other attendee matched a member)' : ''}`);
+        if (c.unmatched.length) lines.push(`                 not matched: ${c.unmatched.map(u => JSON.stringify(u)).join(', ')}. To add a reader: gbrain repair visibility --source ${COMPANY_SOURCE} --slug ${c.slug} --readers ${c.readers.join(',')},<member>`);
+      }
+    }
+    if (t.not_scoped) lines.push(`           calls kept open, as before: ${t.not_scoped.why}${t.not_scoped.command ? ` Run: ${t.not_scoped.command}` : ''}`);
     if (t.readers) lines.push(`           readable by: ${t.readers.detail}`);
     if (t.egress) lines.push(`           what leaves this machine: ${t.egress.detail}`);
   }
@@ -540,6 +689,28 @@ export function layoutNotices(o: LayoutOutcome | null, harness: string, scope: L
       why: i.action === 'deferred' ? `${i.dir} holds more than ${IMPORT_INLINE_MAX} ${i === o.transcripts ? 'call' : 'markdown'} files, so setup did not import it inline.`
         : `The import of ${i.dir} did not finish (${i.detail ?? 'unknown error'}); nothing else changed.`,
       fix: { argv: i.argv, consent: [], actor: 'agent', requires_exclusive: true, why: 'Imports the folder (read only) into the brain; run it as its own step.' },
+    });
+  }
+  const hh = o.household;
+  if (hh && (!hh.result || hh.result.error || hh.result.steps.some(s => s.state === 'blocked'))) {
+    const resume = hh.result?.error && hh.result.receipt_id ? [...setupArgv(harness, scope, source), '--shape', 'household', '--resume', hh.result.receipt_id, '--yes'] : [...hh.argv.filter(a => a !== '--yes'), '--yes'];
+    out.push({
+      code: 'household_template_pending', kind: 'coaching',
+      why: hh.result?.error ? `The household template stopped: ${hh.result.error.message}. Every step is idempotent.`
+        : hh.result ? 'The household template has BLOCKED steps, so it wrote nothing; each BLOCKED line names its fix.' : `The household template did not run (${hh.detail ?? 'unknown error'}).`,
+      fix: { argv: resume, consent: ['credentials'], actor: 'agent', requires_exclusive: true,
+        why: 'Finishes the household template: members, groups, folder rules and one key file per member.',
+        ...(hh.result?.error ? {} : { ask_user: true as const, user_message: 'The household setup needs a change before it can run; the BLOCKED lines say which. Once fixed, run it again with --yes.' }) },
+    });
+  }
+  const tm = o.team;
+  if (tm && (!tm.result || tm.result.error || (tm.result.fresh.ok && teamBlocked(tm.result)))) {
+    out.push({
+      code: 'team_template_pending', kind: 'coaching',
+      why: tm.result?.error ? `The team template stopped: ${tm.result.error.message}. Every step is idempotent and member keys come last.`
+        : tm.result ? 'The team template has BLOCKED keys, so it wrote nothing; each BLOCKED line names its fix.' : `The team template did not run (${tm.detail ?? 'unknown error'}).`,
+      fix: { argv: [...tm.argv.filter(a => a !== '--yes'), '--yes'], consent: ['credentials'], actor: 'agent', requires_exclusive: true,
+        why: 'Finishes the team template: owner, members, groups, folder rules and one key file per member.' },
     });
   }
   const failed = o.pages.filter(p => p.action === 'failed');
@@ -610,7 +781,9 @@ export async function askBrainShape(folders: string[] = candidateNoteFolders(), 
     const raw = (await line(`${prompt} (Enter ${hint ? 'for the one shown' : 'to skip'}, "none" to skip)${hint ? ` [${hint}]` : ''}: `)) ?? 'none';
     const picked = raw === 'none' ? null : raw || hint || null;
     if (!picked) return null;
-    const abs = resolve(picked.startsWith('~/') ? join(homedir(), picked.slice(2)) : picked);
+    const isWin = process.platform === 'win32';
+    const pathOps = isWin ? win32 : posix;
+    const abs = pathOps.resolve(expandLayoutHome(picked, isWin, homedir(), pathOps));
     try { if (statSync(abs).isDirectory()) return abs; } catch { /* below */ }
     process.stderr.write(`${picked} is not a folder; skipping that import (run gbrain import <dir> --no-embed later)\n`);
     return null;

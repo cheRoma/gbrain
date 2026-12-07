@@ -110,8 +110,9 @@ Classic brains / advanced (classic sync, processing opt-outs, one-off repair):
   --workers N          Run the import phase with N parallel workers
                        (alias: --concurrency). Default: 4 when the
                        diff is >100 files, else serial.
-  --repo <path>        Path to the brain repo. Defaults to the path
-                       saved by 'gbrain init'.
+  --repo <path>        Resolve a registered source by its checkout path
+                       (register first with 'gbrain sources add <id>
+                       --path <path>'; classic brains accept any repo).
   --full               Force a full re-sync (rare; usually incremental).
   --redact-paths       With --dry-run --json: sample paths become sha256
                        prefixes and slugs are dropped, so the counts can
@@ -423,7 +424,7 @@ export function parseSyncFanoutFlags(args: string[], syncAll: boolean) {
     console.error(`--timeout requires either --source <id> or --all to scope the per-source budget.`);
     process.exit(1);
   }
-  return { serialFlag, noAutoEmbed, maxSources, strategyArg, srcSubpath, excludePatterns, includeHiddenPatterns, concurrency, timeoutSeconds, explicitSourceArg };
+  return { serialFlag, noAutoEmbed, maxSources: maxSources ?? parallelOverride, strategyArg, srcSubpath, excludePatterns, includeHiddenPatterns, concurrency, timeoutSeconds, explicitSourceArg };
 }
 
 export type SyncFanoutFlags = ReturnType<typeof parseSyncFanoutFlags>;

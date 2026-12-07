@@ -16,7 +16,7 @@ import { adminHostConfig } from './persistence-admin.ts';
 import type { AddSourceOpts } from '../core/sources-ops.ts';
 
 export const SOURCE_LIFECYCLE_HELP = `Managed source administration:
-  gbrain sources add <id> [--path <directory> | --url <https-url> | --kind github|google|meetings|slack]
+  gbrain sources add <id> [--path <directory> | --url <https-url> | --kind github|google|meetings|slack|imessage]
   gbrain sources archive <id>
   gbrain sources restore <id> [--no-federate]
   gbrain sources remove <id> --confirm-destructive
@@ -63,6 +63,11 @@ async function addOutcome(result: Record<string, unknown>, parsed?: ParsedSource
   const notices = await (await import('./sources-add-next.ts')).reportAddOutcome({ id: options.id, chosen: connector ? true : options.federated,
     federated: federated === true,
     path: options.localPath && typeof result.local_path === 'string' ? result.local_path : null, json: false, say: line => console.error(line.trim()) });
+  const dup = result.duplicate_import;
+  if (Array.isArray(dup) && dup.length > 0) {
+    const { formatDuplicateImportWarning } = await import('../core/duplicate-import-check.ts');
+    console.error(formatDuplicateImportWarning(options.id, dup as import('../core/duplicate-import-check.ts').PriorDirectoryImport[]));
+  }
   return notices ? { ...result, notices } : result;
 }
 

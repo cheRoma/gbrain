@@ -254,6 +254,9 @@ export function parseHarnessArgs(rest: string[]): HarnessFlags {
   out.tokenName = value('--token-name') ?? out.tokenName;
   const token = value('--token');
   if (token !== undefined) out.token = token;
+  const tokenFile = value('--token-file'); // keeps a key (setup's team lane: the owner's) off the process list
+  if (tokenFile !== undefined && token !== undefined) { out.error = 'pass --token or --token-file, not both'; return out; }
+  if (tokenFile !== undefined) try { out.token = readFileSync(tokenFile, 'utf8').trim(); } catch (e) { out.error = `--token-file ${tokenFile} cannot be read (${(e as Error).message})`; return out; }
   const name = value('--name');
   if (name !== undefined) {
     if (!isValidName(name)) {
@@ -839,8 +842,8 @@ function withheldOperationsNote(name: string, count: number): string {
 }
 
 async function harnessOperationSnapshot(follow: boolean): Promise<string[]> {
-  const { operations } = await import('../operations.ts');
-  return operations.filter(op => !op.localOnly && (op.scope === 'read' || op.scope === 'write') &&
+  const [{ operations }, { addedOnlyByName }] = await Promise.all([import('../operations.ts'), import('../ops/execution-prerequisites.ts')]);
+  return operations.filter(op => !op.localOnly && (op.scope === 'read' || op.scope === 'write') && !addedOnlyByName(op.name) &&
     (op.requiredScopes ?? []).every(scope => follow && scope === 'skills_member_self')).map(op => op.name).sort();
 }
 
