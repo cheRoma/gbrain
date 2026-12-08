@@ -46,6 +46,9 @@ describe('deriveProjectFromSlug', () => {
     ['chat/2026-05-30-m-planner-a89d8b9a-p1', 'm-planner'],
     ['chat/2026-05-29-roma-242e4067', 'roma'],
     ['chat/2026-06-10-vatutinki-1b4e4efe', 'vatutinki'],
+    ['chat/opencode/2026-12-07-widget-app-0123456789abcdef0123-p1', 'widget-app'],
+    ['chat/opencode/2026-12-07-widget-app-0123456789abcdef0123-p12', 'widget-app'],
+    ['chat/opencode/2026-12-07-home-0123456789abcdef0123', 'home'],
   ])('%s → %s', (slug, expected) => {
     expect(deriveProjectFromSlug(slug)).toBe(expected);
   });
@@ -55,12 +58,36 @@ describe('deriveProjectFromSlug', () => {
     ['chat/sess-2026-06-03'],
     ['chat/upper-test'],
     ['notes/foo'],
+    ['chat/other/2026-12-07-widget-app-0123456789abcdef0123-p1'],
+    ['chat/opencode/2026-12-07-nested/widget-app-0123456789abcdef0123-p1'],
+    ['chat/opencode/2026-12-07-widget-app-not-a-session-p1'],
   ])('%s → null (not a session-capture slug)', (slug) => {
     expect(deriveProjectFromSlug(slug)).toBeNull();
   });
 });
 
 describe('runPhaseLinkChat', () => {
+  test('links OpenCode parts into the existing hub once and ignores non-project captures', async () => {
+    await engine.setConfig('cycle.link_chat.enabled', 'true');
+    await engine.putPage('projects/widget-app/index', {
+      type: 'hub', title: 'Widget app', compiled_truth: 'Existing hub.',
+      timeline: '', frontmatter: {},
+    });
+    const root = 'chat/opencode/2026-12-07-widget-app-0123456789abcdef0123';
+    await seedChat(`${root}-p1`);
+    await seedChat(`${root}-p2`);
+    await seedChat('chat/opencode/2026-12-07-home-0123456789abcdef0123-p1');
+    const first = await runPhaseLinkChat(engine, {});
+    expect(first.details.linked).toBe(2);
+    expect(first.details.hubs_created).toBe(0);
+    for (const suffix of ['p1', 'p2']) {
+      const links = await engine.getBacklinks(`${root}-${suffix}`, { sourceId: 'default' });
+      expect(links.map((link) => link.from_slug)).toEqual(['projects/widget-app/index']);
+    }
+    expect((await runPhaseLinkChat(engine, {})).details.linked).toBe(0);
+    expect(await engine.getPage('projects/home/_index', { sourceId: 'default' })).toBeNull();
+  });
+
   test('disabled by default → skipped with enable hint', async () => {
     const r = await runPhaseLinkChat(engine, {});
     expect(r.status).toBe('skipped');

@@ -66,15 +66,15 @@ const CFG_PREFIX = 'cycle.link_chat';
 
 /**
  * Derive the project name from a capture slug
- * `chat/YYYY-MM-DD-<project>-<shortid>[-pN]`. The short id is the first 8 hex
- * chars of the session id (or the literal `nosession`); `-pN` is the optional
+ * `chat/[opencode/]YYYY-MM-DD-<project>-<shortid>[-pN]`. The short id is hex
+ * (or the literal `nosession`); `-pN` is the optional
  * multi-part suffix the hook appends to long transcripts. Returns null for
  * slugs that don't match the session-capture shape (probe/test pages,
  * hand-made notes), so callers skip them rather than mis-linking.
  */
 export function deriveProjectFromSlug(slug: string): string | null {
   const m = slug.match(
-    /^chat\/\d{4}-\d{2}-\d{2}-(.+)-(?:[0-9a-f]{6,}|nosession)(?:-p\d+)?$/,
+    /^chat\/(?:opencode\/)?\d{4}-\d{2}-\d{2}-([^/]+)-(?:[0-9a-f]{6,}|nosession)(?:-p\d+)?$/,
   );
   if (!m) return null;
   const project = m[1].trim();
