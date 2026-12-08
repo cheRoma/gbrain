@@ -33,11 +33,16 @@ if (RUN) {
     entry.views.add(engineReads ? 'engineReads' : 'plain');
     seen.set(member, entry);
   });
-  await registerPostgresTests(
-    () => import('../managed-maintenance.test.ts'),
-    () => import('../pathological/s-managed-sync-job-pull.test.ts'),
-    () => import('../managed-facts-backstop.test.ts'),
-  );
+  // Imported suites own their lifecycle hooks; a sibling's fake provider must not leak into maintenance.
+  await describe('managed maintenance preparation', async () => {
+    await registerPostgresTests(() => import('../managed-maintenance.test.ts'));
+  });
+  await describe('managed sync preparation', async () => {
+    await registerPostgresTests(() => import('../pathological/s-managed-sync-job-pull.test.ts'));
+  });
+  await describe('managed facts preparation', async () => {
+    await registerPostgresTests(() => import('../managed-facts-backstop.test.ts'));
+  });
   // The Postgres-only flows come from their shared helpers: an e2e file may not import another e2e test file.
   defineSegmentedSyncReplacePostgresArm();
 }

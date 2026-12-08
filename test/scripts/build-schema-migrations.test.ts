@@ -175,9 +175,10 @@ describe('generator diagnostics (FAIL/Why/Fix/See)', () => {
 
 describe('out-of-order landing check', () => {
   test('reads the base ref versions (pre-W3 base parses migrate.ts literals)', () => {
-    const r = spawnSync('git', ['rev-parse', '--verify', '-q', 'origin/master^{commit}'], { cwd: REPO });
-    if (r.status !== 0) return; // no origin/master in this checkout; the CI verify job fetches it
-    const base = baseMigrations('origin/master');
+    const ref = process.env.GBRAIN_TEST_MIGRATION_BASE_REF ?? 'origin/master';
+    const r = spawnSync('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd: REPO });
+    if (r.status !== 0) return; // The CI verify job fetches the configured base ref.
+    const base = baseMigrations(ref);
     expect(base.size).toBeGreaterThan(150);
     expect(base.get(2)).toBe('slugify_existing_pages');
   });

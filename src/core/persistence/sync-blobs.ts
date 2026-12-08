@@ -23,18 +23,47 @@ export interface TreeBlob { oid: string; size: number }
 
 function git(gitRoot: string, args: string[], input?: string, maxBuffer = 32 * 1024 ** 2, env: NodeJS.ProcessEnv = {}): Buffer {
   return execFileSync('git', ['-c', 'core.quotepath=false', ...HARDENED_GIT_ARGS, '-C', gitRoot, ...args],
-    { env: gitChildEnv({ ...noLazyFetchEnv(), ...env }), timeout: 60_000, maxBuffer, stdio: ['pipe', 'pipe', 'pipe'], ...(input !== undefined ? { input } : {}) });
+    { env: gitChildEnv({ ...noLazyFetchEnv(), ...env, LC_ALL: 'C' }), timeout: 60_000, maxBuffer, stdio: ['pipe', 'pipe', 'pipe'], ...(input !== undefined ? { input } : {}) });
 }
 
 /** At this many paths `readTreeBlobs` lists the whole tree once instead of path chunks (#6712: the prescreen of a tree walk). */
 const WHOLE_TREE_AT = 1000;
-/** Blob id and size of Git paths at a commit, in chunked `ls-tree` calls (never one process per file), or one recursive listing for a large set. */
+
+/** Older Git aborts size reads for unfetched promisor blobs instead of returning the usual BAD size. */
+function missingPromisorObject(error: unknown): boolean {
+  const failure = error as { status?: number; stderr?: unknown } | null;
+  return failure?.status === 128 && /(?:^|\n)fatal: could not fetch (?:[0-9a-f]{40}|[0-9a-f]{64}) from promisor remote(?:\r?\n|$)/.test(String(failure.stderr ?? ''));
+}
+
+function treeRows(gitRoot: string, args: string[], maxBuffer: number | undefined, wanted: Set<string> | null): string[] {
+  try { return git(gitRoot, args, undefined, maxBuffer).toString('utf8').split('\0'); } catch (error) {
+    if (!missingPromisorObject(error)) throw error;
+  }
+  // Listing without -l needs only trees. Read sizes separately so one absent blob cannot hide local peers.
+  const rows = git(gitRoot, args.filter(arg => arg !== '-l'), undefined, maxBuffer).toString('utf8').split('\0');
+  const sizes = new Map<string, string>();
+  return rows.map(row => {
+    const tab = row.indexOf('\t');
+    if (tab < 0 || wanted && !wanted.has(row.slice(tab + 1))) return row;
+    const [, kind, oid] = row.slice(0, tab).split(/\s+/);
+    if (kind !== 'blob') return row;
+    if (!sizes.has(oid!)) {
+      try { sizes.set(oid!, git(gitRoot, ['cat-file', '-s', oid!], undefined, 1024).toString('utf8').trim()); } catch (error) {
+        if (!missingPromisorObject(error)) throw error;
+        sizes.set(oid!, 'BAD');
+      }
+    }
+    return `${row.slice(0, tab)} ${sizes.get(oid!)}${row.slice(tab)}`;
+  });
+}
+
+/** Blob ids and sizes in chunked `ls-tree` calls, or one recursive listing for a large set; older promisor failures use per-blob size probes. */
 export function readTreeBlobs(gitRoot: string, target: string, gitPaths: string[]): Map<string, TreeBlob> {
   const out = new Map<string, TreeBlob>();
   const whole = gitPaths.length >= WHOLE_TREE_AT, wanted = whole ? new Set(gitPaths) : null;
   for (let i = 0; i < gitPaths.length; i += 500) {
-    const rows = (whole ? git(gitRoot, ['ls-tree', '-r', '-l', '-z', target], undefined, 512 * 1024 ** 2)
-      : git(gitRoot, ['ls-tree', '-l', '-z', target, '--', ...literalPathspecs(gitPaths.slice(i, i + 500))])).toString('utf8').split('\0');
+    const rows = whole ? treeRows(gitRoot, ['ls-tree', '-r', '-l', '-z', target], 512 * 1024 ** 2, wanted)
+      : treeRows(gitRoot, ['ls-tree', '-l', '-z', target, '--', ...literalPathspecs(gitPaths.slice(i, i + 500))], undefined, null);
     for (const row of rows) {
       const tab = row.indexOf('\t');
       if (tab < 0 || wanted && !wanted.has(row.slice(tab + 1))) continue;

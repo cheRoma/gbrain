@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { BrainEngine } from '../src/core/engine.ts';
-import { __setNoLazyFetchForTests, __setPinnedWindowForTests } from '../src/core/persistence/sync-blobs.ts';
+import { __setNoLazyFetchForTests, __setPinnedWindowForTests, readBlobContents, readTreeBlobs } from '../src/core/persistence/sync-blobs.ts';
 import { readGitSourceHolds } from '../src/core/persistence/sync-holds.ts';
 import { __resetHistoryIndexesForTest, readOriginEvidence } from '../src/core/persistence/sync-origin-evidence.ts';
 import { performManagedSync } from '../src/core/persistence/sync-run.ts';
@@ -165,6 +165,34 @@ for (const backend of testBackends()) describe('[' + backend + '] managed sync i
       expect(held[0]!.message).toContain('partial clone');
       expect(await live(engine)).toEqual([]);
     }, root => { remote = bloblessClone(root, ['seed', 'a'], false); });
+  }, 240_000);
+  test('a blobless tree with one local blob preserves its size and content while missing peers never fetch, including older Git', async () => {
+    for (const lazyOff of [true, false]) {
+      let remote: ReturnType<typeof server> | undefined;
+      await brain(async ({ engine, root }) => {
+        const content = git(root, 'cat-file', '-p', 'HEAD:notes/seed.md');
+        rmSync(remote!.marker, { force: true });
+        const restore = __setNoLazyFetchForTests(lazyOff);
+        try {
+          const blobs = await withEnv({ LC_ALL: 'ru_RU.UTF-8', LANGUAGE: 'ru' },
+            () => readTreeBlobs(root, 'HEAD', ['notes/a.md', 'notes/seed.md']));
+          expect(blobs.size).toBe(2);
+          expect(blobs.get('notes/seed.md')!.size).toBe(Buffer.byteLength(note('seed')));
+          expect(Number.isNaN(blobs.get('notes/a.md')!.size)).toBe(true);
+          const whole = readTreeBlobs(root, 'HEAD', ['notes/a.md', 'notes/seed.md',
+            ...Array.from({ length: 1000 }, (_, i) => `absent/${i}.md`)]);
+          expect([...whole]).toEqual([...blobs]);
+          const contents = readBlobContents(root, [...blobs.values()]);
+          expect(contents.size).toBe(1);
+          expect(contents.get(blobs.get('notes/seed.md')!.oid)!.trim()).toBe(content);
+          expect(() => readTreeBlobs(root, 'not-a-revision', ['notes/seed.md'])).toThrow();
+          await performManagedSync(engine, OPTS);
+          expect((await holds(engine)).map(hold => [hold.path, hold.code])).toEqual([['notes/a.md', 'git_object_missing']]);
+          expect(await live(engine)).toEqual(['notes/seed']);
+          expect(existsSync(remote!.marker)).toBe(false);
+        } finally { restore(); }
+      }, root => { remote = bloblessClone(root, ['seed', 'a'], false); });
+    }
   }, 240_000);
   test('a missing blob is fetched on neither read path, nor by a Git that ignores GIT_NO_LAZY_FETCH, even where the environment allows the file transport: the cat-file --batch window and the git show fallback each hold it', async () => {
     for (const arm of [{ window: null, lazyOff: true, allowFile: false }, { window: 0, lazyOff: true, allowFile: false }, { window: null, lazyOff: false, allowFile: false }, { window: 0, lazyOff: false, allowFile: false },
