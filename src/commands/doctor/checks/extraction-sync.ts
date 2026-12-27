@@ -10,7 +10,7 @@ import type { BrainEngine } from '../../../core/engine.ts';
 import { probeSourceGitState } from '../../../core/git-head.ts';
 // v0.41.32.0: remote staleness reads the stored newest_content_at column via
 // this pure comparator (no git subprocess on the HTTP MCP doctor path).
-import { lagFromContentMs, loadSyncFreshnessSources, resolveStalenessCeilingSeconds } from '../../../core/source-health.ts';
+import { lagFromContentMs, loadSyncFreshnessSources, resolveStalenessCeilingSeconds, syncIncludesWorkingTree } from '../../../core/source-health.ts';
 import { resolveHoursEnv } from '../../../core/env-number.ts';
 import { chunkerStamp } from '../../../core/chunkers/code.ts';
 import { formatSmallBrainBacklogNote } from '../../../core/link-extraction-watermark.ts';
@@ -38,9 +38,11 @@ import { isOwnedContentSchemaMissing, ownedContentFreshness } from '../../../cor
 import { readOnlyCatalogPackSourceIds } from '../../../core/shared-skills/adopted-packs.ts';
 import { connectorAuthorities } from '../../../core/persistence/connector-authority.ts';
 import { parseSourceConfig } from '../../../core/sources-load.ts';
+import { EXTRACT_ATOMS_SWITCH, paidStepOff } from '../../../core/paid-step-switch.ts';
 import { checkError } from '../check-fix.ts';
 import { checkpointMovedFix, firstSyncRunning, noSuccessfulSync, receiptContentDirectory, stoppedConnectorIssues, type SyncOutcomeEntry } from '../sync-outcome.ts';
-import { haltReasonsWithUnknown, readRecordedHaltReasons7d, topHaltReason } from '../../../core/extract/rollup-writer.ts';
+import { activeProviderAuthOutageCheck, haltReasonsWithUnknown, readRecordedHaltReasons7d, topHaltReason } from '../../../core/extract/rollup-writer.ts';
+import { doctorVerify } from '../check-fix.ts';
 
 /** Local alias; the shared warn-once memo lives in core so it can't fork per module. */
 const _resolveSyncFreshnessHours = resolveHoursEnv;
@@ -692,6 +694,14 @@ async function extractAtomsBacklogCheck(
     const gate = await resolvePackPhaseGate(engine, 'extract_atoms').catch(() => ({ declared: false, consent_required: false }));
     const declared = gate.declared && !gate.consent_required;
 
+    if (await paidStepOff(engine, EXTRACT_ATOMS_SWITCH)) {
+      return {
+        name, status: 'ok',
+        message: `atom extraction is off (${EXTRACT_ATOMS_SWITCH}); ${backlog} page(s) would be eligible`,
+        details: { backlog, pack_declares_phase: declared, switched_off: true, known_approximation: approx },
+      };
+    }
+
     if (backlog === 0) {
       return {
         name, status: 'ok',
@@ -984,12 +994,10 @@ export async function computeExtractHealthCheck(
       rollup_write_failures: number;
       last_updated_at: Date | string | null;
       last_halt_age_days: number | string | null;
+      recent_completed_count: number | string | null;
     };
 
-    // #4482: expected_limit_count (migration v141) counts runs that stopped
-    // at an EXPECTED budget/deadline cap — successful partial progress, not
-    // failures. Pre-v141 brains lack the column; retry without it (caps read
-    // as 0, i.e. "unknown" — old conflated halt rows keep today's semantics).
+    // #4482: expected_limit_count (v141) counts expected budget/deadline caps; pre-v141 brains retry without it.
     const rollupQuery = (withExpected: boolean) =>
       `SELECT
          kind,
@@ -998,6 +1006,7 @@ export async function computeExtractHealthCheck(
          SUM(eval_fail_count) AS eval_fail_count,
          SUM(halt_count) AS halt_count,
          SUM(round_completed_count) AS round_completed_count,
+         COALESCE(SUM(${withExpected ? 'round_completed_count + expected_limit_count' : 'round_completed_count'}) FILTER (WHERE day >= (now() AT TIME ZONE 'UTC')::date - 1), 0) AS recent_completed_count,
          ${withExpected ? 'SUM(expected_limit_count)' : '0'} AS expected_limit_count,
          SUM(rollup_write_failures) AS rollup_write_failures,
          MAX(updated_at) AS last_updated_at,
@@ -1013,8 +1022,8 @@ export async function computeExtractHealthCheck(
       if (!isMissingSchemaObject(err, 'column', 'expected_limit_count')) throw err;
       rows = await engine.executeRaw<RollupRow>(rollupQuery(false), []);
     }
-    // #5495: recorded halt reasons per kind over the same 7 days (migration v239).
-    const recordedReasons = await readRecordedHaltReasons7d(engine);
+    const recentReasons = new Map<string, Record<string, number>>();
+    const recordedReasons = await readRecordedHaltReasons7d(engine, recentReasons);
 
     if (rows.length === 0) {
       return {
@@ -1077,8 +1086,9 @@ export async function computeExtractHealthCheck(
       0,
     );
 
-    // High halt rates: per F-OUT-19 doctor surfaces extractor health
-    // distinctly from rollup write health.
+    const recentCompleted = new Map(rows.map(r => [r.kind, Number(r.recent_completed_count) || 0]));
+    const authOutage = activeProviderAuthOutageCheck(kinds, recentReasons, recentCompleted, totalRollupFailures, doctorVerify(name));
+    if (authOutage) return authOutage;
     const highHaltKinds = kinds.filter(k => k.halt_rate > 0.10);
 
     if (highHaltKinds.length > 0) {
@@ -1275,6 +1285,7 @@ export async function checkSyncFreshness(
     let upstream_unknown_count = 0, upstream_behind_count = 0;
     const staleIds: string[] = [];
     const stoppedConnectors = await stoppedConnectorIssues(engine, sources, now - failMs).catch(() => new Map());
+    const includeWorkingTree = await syncIncludesWorkingTree(engine);
     for (const source of sources) {
       if (ownedContent.has(source.id)) { writer_owned_count++; continue; }
       if (catalogPacks.ids.has(source.id)) { read_only_pack_count++; continue; }
@@ -1387,11 +1398,7 @@ export async function checkSyncFreshness(
       // masked (D7): it disables the fallback too.
       let cloneUnavailable = false;
       if (localOnly) {
-        const gitState = probeSourceGitState(
-          source.local_path,
-          source.last_commit,
-          { requireCleanWorkingTree: 'ignore-untracked' },
-        );
+        const gitState = probeSourceGitState(source.local_path, source.last_commit, { requireCleanWorkingTree: includeWorkingTree === false ? 'ignore-untracked-when-detached' : 'ignore-untracked' });
         const chunkerMatch = source.chunker_version === currentChunkerVersion;
         if (gitState === 'unchanged' && chunkerMatch) {
           unchanged_count++;

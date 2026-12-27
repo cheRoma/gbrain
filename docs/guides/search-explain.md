@@ -30,7 +30,7 @@ Each row's `score_details`:
 
 | Field | Meaning |
 |---|---|
-| `arms` | One entry per retrieval arm instance that returned the row: `vector`, `vector_variant#N`, `vector_clause#N`, `image`, `keyword`, `title`, `relational`. `rank` is 1-based; `fusion_rank` is the 0-based rank fusion used; `contribution` = `weight / (k + fusion_rank)`. `vote: "page"` means the vote counts for the whole page (carried by its lead chunk). |
+| `arms` | One entry per retrieval arm instance that returned the row: `vector`, `vector_variant#N`, `vector_clause#N`, `image`, `keyword`, `title`, `title_relaxed`, `relational`. `rank` is 1-based; `fusion_rank` is the 0-based rank fusion used; `contribution` = `weight / (k + fusion_rank)`. `vote: "page"` means the vote counts for the whole page (carried by its lead chunk). |
 | `rrf` | `raw` (summed votes), `normalized` (divided by the best row), `compiled_truth_boost`. `state: "not_run"` on single-arm paths. |
 | `blend` | The cosine blend: `0.7 × norm_rrf + 0.3 × cosine`. `not_run` without a query embedding. |
 | `base_score` | The score entering the post-fusion boosts. |
@@ -41,13 +41,23 @@ Each row's `score_details`:
 A stage the search did not run is reported as `not_run` or `skipped` with a
 reason, never as an invented value.
 
+When `explain: true` is set, each returned row also carries `missing_terms`
+(the query's non-stopword terms and identifiers absent from that row), and
+`_meta.retrieval.term_evidence` includes `missing_from_results`, `query_terms`,
+and `matched_in_results`. On normal calls (`explain` omitted or `false`),
+`search` and `query` attach `_meta.retrieval.term_evidence` (`{ "missing_from_results": [...] }`)
+only when at least one row is returned and at least one query term is absent from
+every returned row — clean hits and empty 0-result responses omit it completely
+to keep payload size unchanged, and `--explain` prints a `missing from results:`
+header line whenever terms are missing.
+
 ## See where the time went
 
 Every `search` and `query` response with `include_meta: true` (and every
 thin-client or local CLI call by default) carries its stage timings in
 `_meta.retrieval.timings` (never in the result text; lean remote MCP omits it),
-and `gbrain search --explain` / `gbrain query --explain` print them as the
-first header line, on empty and degraded responses too:
+and `gbrain search --explain` / `gbrain query --explain` print them in the
+header block, on empty and degraded responses too:
 
 ```text
 timings: 74ms total — setup 1, lexical 12, relational 0, embed 0, vector 16, fuse 26, post_fusion 9, rerank 2, alias_fanout 0, anchoring 0, facts_arm 5, response 3, other 0 (overlapped: keyword_arm 12, title_arm 12)
@@ -68,9 +78,11 @@ All values are integer milliseconds.
 ### The whole CLI call and what it spent
 
 `gbrain search --json --timings` and `gbrain query --json --timings` print
-`{ "results": [...], "timings_ms": {...}, "cost": {...}, "keyword_matches": {...} }` instead of the bare
-result array (plain `--json` is unchanged); without `--json`, `--timings`
-adds one `timings:` line on stderr.
+`{ "results": [...], "timings_ms": {...}, "cost": {...}, "keyword_matches": {...}, "term_evidence": {...} }`
+instead of the bare result array (plain `--json` is unchanged; `term_evidence`
+is omitted on clean hits); without `--json`, `--timings` adds one `timings:`
+line on stderr. Whenever query terms are absent from the returned rows, CLI
+`search` and `query` also print a `Missing from results:` line on stderr.
 
 `keyword_matches` is how many pages contain the query's words (a literal
 match, the set `gbrain search --match keyword` lists), in one of three forms:
@@ -127,7 +139,7 @@ failed on the call, `why` names it, since a failed arm is not evidence of absenc
 | `target_dropped_return_sizing` | Autocut or adaptive return trimmed it. | `get_page`, or repeat with `autocut: false` (query). |
 | `target_dropped_token_budget` | The evidence budget filled first. | Repeat with a larger `token_budget`. |
 | `target_dropped_relaxed_keyword` | Only a loose keyword match found it. | `get_page`, or rephrase with the page's own terms. |
-| `target_not_retrieved` | No arm returned it for this query. | `query --expand` (`expand: true`; one call to the configured expansion model) or rephrase. The fix carries `consent: ["paid", "egress"]`, so it renders `next: ask_user`: the agent asks before sending the query to the model. |
+| `target_not_retrieved` | No arm returned it for this query. | `query --expand` (`expand: true`; one call to the configured expansion model) or rephrase. The fix carries `consent: ["paid"]`, so it renders `next: ask_user`: the agent asks before the paid call. |
 | `target_not_embedded` | Its chunks have no vectors (held from embedding or not embedded yet), so only a keyword or title match can return it. | `gbrain doctor --json` names the held pages and the embed command. |
 | `target_not_indexed` | The page has no indexed chunks. | `gbrain doctor --json` names the re-index command. |
 | `target_projection_stale` | The page changed and its searchable text is still being rebuilt. | Retry after `gbrain doctor` shows the backlog drained. |

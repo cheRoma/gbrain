@@ -12,13 +12,14 @@
  *   gbrain publish <page-path> --title "Custom Title"  # override title
  */
 
-import { readFileSync, writeFileSync, mkdirSync, realpathSync, statSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync, realpathSync, statSync, type BigIntStats } from 'fs';
 import { randomBytes, randomInt, createCipheriv, createDecipheriv, pbkdf2Sync } from 'crypto';
 import { dirname, basename } from 'path';
 import { frontmatterBodyOffset, validatorFrontmatterFence } from '../core/markdown.ts';
 import { FRONTMATTER_SCHEMA, FrontmatterLanguageError, loadBoundedYaml, scanDataFrontmatter } from '../core/data-frontmatter.ts';
 import { GUEST_WARNING_LINE_RE } from '../core/guests/marker.ts';
 import { opError } from '../core/ops/contract.ts';
+import { resolveCallerPath } from '../core/caller-path.ts';
 
 // Inline marked.js so published HTML is truly self-contained (no CDN dependency). It is embedded at build time
 // because a compiled binary has no node_modules (#10019), and vendored because marked's exports hide the UMD file.
@@ -623,12 +624,16 @@ ${contentScript}
  * (a symlink, a hard link, a case variant on a case-insensitive filesystem), else the same name in the page's real
  * parent folder. Checked before anything is written.
  */
-function refuseOutOverPage(inputPath: string, outPath: string): void {
-  const page = statSync(inputPath);
+export function refuseOutOverPage(
+  inputPath: string,
+  outPath: string,
+  stat: (path: string) => Pick<BigIntStats, 'dev' | 'ino'> = path => statSync(path, { bigint: true }),
+): void {
+  const page = stat(inputPath);
   const pageReal = realpathSync(inputPath);
   let same = false;
   try {
-    const out = statSync(outPath);
+    const out = stat(outPath);
     same = realpathSync(outPath) === pageReal || (out.dev === page.dev && out.ino === page.ino);
   } catch (e) {
     const code = (e as NodeJS.ErrnoException).code;
@@ -658,7 +663,7 @@ export async function runPublish(args: string[]) {
     console.error('');
     console.error('  --password          Auto-generate a password');
     console.error('  --password "secret" Use a specific password');
-    console.error('  --title "Title"     Override the page title');
+    console.error('  --title "Title"     Override the page title (stays readable even with --password)');
     console.error('  --markdown          Write the stripped markdown instead of HTML, for another renderer (brain-pdf)');
     console.error('  --out path          Output file (default: <input-basename>.html, or <input-basename>.shared.md with --markdown)');
     process.exit(1);
@@ -666,12 +671,13 @@ export async function runPublish(args: string[]) {
 
   if (markdownOnly && pwIdx >= 0) throw opError('invalid_params', '--password encrypts the HTML page, and --markdown writes plain markdown, so nothing was written.', 'Drop --password to write the stripped markdown, or drop --markdown to publish encrypted HTML.');
 
-  const raw = readFileSync(inputPath, 'utf-8');
+  const resolvedInput = resolveCallerPath(inputPath, process.env, process.cwd());
+  const raw = readFileSync(resolvedInput, 'utf-8');
   const cleaned = makeShareable(raw);
 
   if (markdownOnly) {
-    const outPath = outIdx >= 0 ? args[outIdx + 1] : basename(inputPath, '.md') + '.shared.md';
-    refuseOutOverPage(inputPath, outPath);
+    const outPath = resolveCallerPath(outIdx >= 0 ? args[outIdx + 1] : basename(resolvedInput, '.md') + '.shared.md', process.env, process.cwd());
+    refuseOutOverPage(resolvedInput, outPath);
     mkdirSync(dirname(outPath), { recursive: true });
     try {
       writeFileSync(outPath, cleaned + '\n', { flag: outIdx >= 0 ? 'w' : 'wx' });
@@ -682,7 +688,8 @@ export async function runPublish(args: string[]) {
     console.log(`Stripped markdown: ${outPath}`);
     return;
   }
-  const title = (titleIdx >= 0 ? args[titleIdx + 1] : null) || extractTitle(cleaned);
+  const explicitTitle = titleIdx >= 0 ? args[titleIdx + 1] : null;
+  const title = explicitTitle || (pwIdx >= 0 ? 'Document' : extractTitle(cleaned));
 
   // Handle password
   let encrypted: EncryptedContent | null = null;
@@ -698,8 +705,8 @@ export async function runPublish(args: string[]) {
   const html = generateHtml({ title, markdown: cleaned, encrypted });
 
   // Determine output path
-  const outPath = outIdx >= 0 ? args[outIdx + 1] : basename(inputPath, '.md') + '.html';
-  refuseOutOverPage(inputPath, outPath);
+  const outPath = resolveCallerPath(outIdx >= 0 ? args[outIdx + 1] : basename(resolvedInput, '.md') + '.html', process.env, process.cwd());
+  refuseOutOverPage(resolvedInput, outPath);
   mkdirSync(dirname(outPath), { recursive: true });
   writeFileSync(outPath, html);
 

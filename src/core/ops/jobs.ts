@@ -1,7 +1,7 @@
-import { prepareRemoteJob, prepareRemoteAgent, assertRemoteJobControl } from '../minions/submission-authority.ts';
+import { assertRemoteJobName, prepareRemoteJob, prepareRemoteAgent, assertRemoteJobControl } from '../minions/submission-authority.ts';
 import type { MinionJob } from '../minions/types.ts';
 import { jobAudienceKey, jobOwnedSql, jobOwnerParams, type JobActor, type JobOwner } from '../minions/types.ts';
-import { currentCallerAccess } from '../search/private-visibility.ts';
+import { appliesRemoteReadPolicy, currentCallerAccess } from '../search/private-visibility.ts';
 
 function publicJob(job: MinionJob) {
   const { submission_authority: _authority, ...visible } = job;
@@ -12,14 +12,14 @@ function publicJob(job: MinionJob) {
 async function visibleJobs(ctx: OperationContext, jobs: MinionJob[], owner: JobOwner | null) {
   if (owner === null) return jobs.map(publicJob);
   const { describeJobs, withFencedCounts } = await import('../minions/job-insight.ts');
-  const insight = await describeJobs(ctx.engine, jobs, { owner, remote: ctx.remote !== false });
+  const insight = await describeJobs(ctx.engine, jobs, { owner, remote: appliesRemoteReadPolicy(ctx.remote) });
   return jobs.map(job => withFencedCounts(publicJob(job), insight.get(job.id)));
 }
 
 /** #7241: public jobs with submitted_by, blocked_by, liveness and spend (job-insight.ts), fenced like the row read. */
 async function insightJobs(ctx: OperationContext, jobs: MinionJob[], owner: JobOwner | null) {
   const { describeJobs, withInsight } = await import('../minions/job-insight.ts');
-  const insight = await describeJobs(ctx.engine, jobs, { owner, remote: ctx.remote !== false });
+  const insight = await describeJobs(ctx.engine, jobs, { owner, remote: appliesRemoteReadPolicy(ctx.remote) });
   return jobs.map(job => withInsight(publicJob(job), insight.get(job.id)));
 }
 
@@ -89,7 +89,16 @@ import {
  *     No credential identity → permission_denied (fail closed).
  */
 export function agentOwnerFence(ctx: OperationContext, opName: string): JobOwner | null {
-  if (ctx.remote === false) return null;
+  if (!appliesRemoteReadPolicy(ctx.remote)) return null;
+  if (ctx.remote === false) {
+    const access = currentCallerAccess();
+    if (access.owner && !access.actor && !access.audience?.length) return null;
+    throw scopeDeniedError({
+      op: opName, required: ['admin'], auth: ctx.auth, transport: 'stdio',
+      message: `${opName} under --as requires owner access or an authenticated client identity.`,
+      legacy_error: 'permission_denied',
+    });
+  }
   if (!ctx.auth && ctx.transport === 'stdio') return null;
   const access = currentCallerAccess();
   if (hasScope(ctx.auth?.scopes ?? [], 'admin') && access.owner && !access.actor && !access.audience?.length) return null;
@@ -160,16 +169,20 @@ function noWorkerSurface(ctx: OperationContext, e: NoEmbedBackfillWorkerSurfaceE
     { fix: known ? fix : { ...fix, inputs: [{ name: 'source-id', how: 'The source to embed (`gbrain sources list` shows them).' }] } });
 }
 
+export const REMOTE_SUBMIT_QUEUE = 'default';
+/** Non-urgent priority floor for remote submit_job calls so remote admins cannot preempt host priority-0 maintenance. */
+export const REMOTE_SUBMIT_PRIORITY = 10;
+
 const submit_job: Operation = {
   name: 'submit_job',
   idempotent: false,
   outputRedaction: { exempt: 'admin-scoped job introspection: job params and results are operator data, not retrieved brain text' },
-  description: 'Submit a background job. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source. Other kinds require local CLI or a dedicated operation.',
+  description: 'Submit a background job. Non-idempotent — before retrying after an ambiguous error, inspect list_jobs first. Remote callers may submit sync, import, lint or lint-fix for their authenticated filesystem source (queue is clamped to "default" and priority to non-urgent 10). Other kinds require local CLI or a dedicated operation.',
   params: {
     name: { type: 'string', required: true, description: 'Remote job type: sync, import, lint, or lint-fix. Local CLI also supports other registered types.' },
     data: { type: 'object', description: 'Remote sync accepts optional pull/noPull (one boolean); other remote jobs accept no parameters. Source and paths are derived from the grant.' },
-    queue: { type: 'string', description: 'Queue name (default: "default")' },
-    priority: { type: 'number', description: 'Priority (0 = highest, default: 0)' },
+    queue: { type: 'string', description: 'Queue name (default: "default"; clamped to "default" for remote callers)' },
+    priority: { type: 'number', description: 'Priority (0 = highest, default: 0; clamped to 10 for remote callers so host priority-0 maintenance is never preempted)' },
     max_attempts: { type: 'number', description: 'Max retry attempts (default: 3)' },
     delay: { type: 'number', description: 'Delay in ms before eligible' },
     timeout_ms: { type: 'number', description: 'Per-job wall-clock timeout in ms; aborted job goes to dead' },
@@ -177,6 +190,7 @@ const submit_job: Operation = {
   },
   mutating: true,
   scope: 'admin',
+  refuse: (ctx, p) => { if (ctx.remote !== false) assertRemoteJobName(typeof p.name === 'string' ? p.name.trim() : ''); },
   handler: async (ctx, p) => {
     let name = typeof p.name === 'string' ? p.name.trim() : '';
     let jobData = { ...((p.data as Record<string, unknown>) || {}) };
@@ -237,9 +251,10 @@ const submit_job: Operation = {
     }
 
     const { APPROVED_PURGE_JOB } = await import('../minions/handlers/purge.ts');
+    if (name === 'unify-types') name = (await import('../minions/handlers/unify-types.ts')).CHECKED_UNIFY_TYPES_JOB;
     const enqueue = (jobName: string, data: Record<string, unknown>) => queue.add(jobName, data, {
-      queue: (p.queue as string) || 'default',
-      priority: (p.priority as number) || 0,
+      queue: ctx.remote === false ? ((p.queue as string) || 'default') : REMOTE_SUBMIT_QUEUE,
+      priority: ctx.remote === false ? ((p.priority as number) || 0) : REMOTE_SUBMIT_PRIORITY,
       max_attempts: (p.max_attempts as number) || 3,
       delay: (p.delay as number) || undefined,
       timeout_ms: (p.timeout_ms as number) || undefined,
@@ -736,6 +751,7 @@ const list_jobs: Operation = {
       const { listFinishedSince, TerminalCursorError } = await import('../minions/terminal-events.ts');
       try {
         const page = await listFinishedSince(ctx.engine, String(p.finished_since), {
+          status: p.status as string | undefined,
           queue: p.queue as string | undefined, name: p.name as string | undefined, limit: (p.limit as number) || 50,
           ...(owner !== null ? { owner } : {}),
         });
@@ -809,12 +825,12 @@ const retry_job: Operation = {
     if (ctx.dryRun) return { dry_run: true, action: 'retry_job', id: p.id };
     const owner = agentOwnerFence(ctx, 'retry_job');
     if (owner !== null) await assertJobOwned(ctx, p.id as number, owner);
-    const { MinionQueue } = await import('../minions/queue.ts');
+    const { MinionQueue, retryMinionJobWithGuard } = await import('../minions/queue.ts');
     const queue = new MinionQueue(ctx.engine);
     const prior = await queue.getJob(p.id as number);
     if (!prior) throw jobNotFound('Job not found');
     await assertRemoteJobControl(ctx, prior);
-    const retried = await queue.retryJob(p.id as number);
+    const retried = await retryMinionJobWithGuard(ctx.engine, p.id as number, undefined, { resetHeldCoverage: true });
     if (!retried) throw jobStateError(p.id, `Cannot retry job ${p.id} (must be failed or dead)`, 'Only failed or dead jobs can be re-queued.');
     // private_queue_owner_token is a capability credential (lease renewal /
     // attach), not job data — never expose it over MCP envelopes.

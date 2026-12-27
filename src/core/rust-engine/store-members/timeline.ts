@@ -1,10 +1,11 @@
 /** Timeline members (BrainEngine addTimelineEntry, addTimelineEntriesBatch, getTimeline). */
 import type { TimelineBatchInput } from '../../engine.ts';
 import type { TimelineEntry, TimelineInput, TimelineOpts } from '../../types.ts';
+import { MEETING_SOURCE_PREFIX } from '../../search/meeting-timeline-access.ts';
 import { toTimelineEntry } from '../store-codec.ts';
 import type { StoreBrain } from '../store.ts';
 import { refuseMember, storeCall, takeOptions, throwIfAborted, type StoreMember } from './common.ts';
-import { CALLER_RECORD, refuseUnmodelledLineage, storePagePolicy, type StorePrivacyPolicy } from './private-provenance.ts';
+import { CALLER_RECORD, callerTiers, refuseUnmodelledLineage, storePagePolicy, type StorePrivacyPolicy } from './private-provenance.ts';
 
 export const addTimelineEntry: StoreMember<[slug: string, entry: TimelineInput, opts?: { skipExistenceCheck?: boolean; sourceId?: string }], boolean> =
   (brain, slug, entry, opts) => {
@@ -15,7 +16,13 @@ export const addTimelineEntry: StoreMember<[slug: string, entry: TimelineInput, 
 export const addTimelineEntriesBatch: StoreMember<[entries: TimelineBatchInput[], opts?: { auditSite?: unknown; signal?: AbortSignal }], number> = (brain, entries, opts) => {
   takeOptions('addTimelineEntriesBatch', opts, [], ['auditSite', 'signal']);
   throwIfAborted(opts?.signal);
-  return storeCall({ member: 'addTimelineEntriesBatch' }, () => brain.addTimelineEntriesBatch(entries));
+  // SQL JSON.stringify uses Date.toJSON; native argument encoding otherwise
+  // sees a Date as an object instead of the timestamp string SQL receives.
+  const encoded = entries.map(entry => {
+    const date: unknown = entry.date;
+    return { ...entry, date: date instanceof Date ? date.toISOString() : entry.date };
+  });
+  return storeCall({ member: 'addTimelineEntriesBatch' }, () => brain.addTimelineEntriesBatch(encoded));
 };
 
 /**
@@ -28,10 +35,10 @@ export const addTimelineEntriesBatch: StoreMember<[entries: TimelineBatchInput[]
  * would show a row the primary hides. `requireSafeChunks` and `takesHoldersAllowList` (readPolicyOpts) are never read by
  * the timeline SQL, so they change nothing here either. The top-level `minTrust` and `suppressFlagged` still refuse.
  */
-function timelineOptions(opts: TimelineOpts | undefined): Record<string, unknown> {
+async function timelineOptions(brain: StoreBrain, opts: TimelineOpts | undefined): Promise<Record<string, unknown>> {
   const scope = takeOptions('getTimeline', opts, ['limit', 'after', 'before', 'sourceId', 'sourceIds'],
-    ['excludePrivate', 'eligibility', 'requireSafeChunks', 'takesHoldersAllowList']);
-  const excludePrivate = storePagePolicy('getTimeline', opts?.excludePrivate, CALLER_RECORD);
+    ['excludePrivate', 'excludeDiary', 'eligibility', 'requireSafeChunks', 'takesHoldersAllowList']);
+  const excludePrivate = await storePagePolicy(brain, 'getTimeline', opts?.excludePrivate, await callerTiers(brain, opts?.excludePrivate, CALLER_RECORD));
   const eligibility = opts?.eligibility;
   if (eligibility?.suppressFlagged) refuseMember('getTimeline', 'eligibility.suppressFlagged: the store holds no write-gate receipts of a seeded brain', 'suppress_flagged_unseeded');
   return {
@@ -50,8 +57,15 @@ function timelineOptions(opts: TimelineOpts | undefined): Record<string, unknown
  * nothing); otherwise it refuses (`refuseUnmodelledLineage`, `rowLineage`).
  */
 export const getTimeline: StoreMember<[slug: string, opts?: TimelineOpts], TimelineEntry[]> = async (brain, slug, opts) => {
-  const scope = timelineOptions(opts);
+  const scope = await timelineOptions(brain, opts);
   await refuseUnmodelledLineage(brain, 'getTimeline', scope.excludePrivate as StorePrivacyPolicy | undefined, { slug, rowLineage: true });
+  if (opts?.excludeDiary && slug.toLowerCase().startsWith('life/diary/')) return [];
   const rows: TimelineEntry[] = await storeCall({ member: 'getTimeline', slug }, () => brain.getTimeline(slug, scope));
+  if (opts?.excludeDiary && rows.some((r) => (r.source ?? '').toLowerCase().includes('life/diary/') || (r as { event_page_id?: number | null }).event_page_id != null)) {
+    refuseMember('getTimeline', 'excludeDiary with diary-referenced or event-linked timeline rows is unmodelled in store');
+  }
+  if (scope.excludePrivate && rows.some((r) => (r.source ?? '').startsWith(MEETING_SOURCE_PREFIX))) {
+    refuseMember('getTimeline', 'excludePrivate with timeline rows copied from a meeting is unmodelled in store');
+  }
   return rows.map((row) => toTimelineEntry(row));
 };

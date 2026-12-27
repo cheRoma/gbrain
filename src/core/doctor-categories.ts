@@ -132,6 +132,7 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   // GBRA-504: guest sources, their writers and the owner credentials that read them (doctor/checks/guest-source.ts).
   'guest_source',
   'extractor_facts_expired',
+  'legacy_facts_read_guard',
   'unwithdrawn_facts',
   'purged_page_facts',
   'loop_facts_drift',
@@ -210,6 +211,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'malformed_path_pages',
   'memory_writeback',
   'core_memory',
+  'compiled_context_withdrawal_stale',
+  'compiled_context_withdrawal_hygiene',
   'grade_confidence_drift',
   'graph_coverage',
   'graph_signals_coverage',
@@ -237,6 +240,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'purge_parked_pages',
   // GST-2689: origins kept from the purge because a page derived from them could not be labelled private (doctor/checks/purge-parks.ts).
   'derived_origin_parked',
+  // #13375: claimed folders gbrain sync still refuses while managed writing is off (doctor/checks/claimed-folder-sync.ts).
+  'claimed_folder_sync',
   // #9469: recent purges this process's purge mirror lacks, so a restore could not replay them (doctor/checks/purge-mirror.ts).
   'purge_mirror',
   // Wave B PR 4: fact purge sweeps of stored derivation results still pending or stalled (doctor/checks/derivation-purge-sweeps.ts).
@@ -253,6 +258,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   'source_routing_health',
   'stale_mentions',
   // GST-1943: storage shelf cards that fail the card schema, interim records not adopted, a hosted shelf directory gone.
+  // GBLIB-289767: attached read-only external reference libraries (doctor/checks/libraries.ts).
+  'libraries',
   'storage_manifest',
   'stub_guard_24h',
   // Fact supersession threshold calibrated for the active embedding model (facts/supersession-threshold.ts).
@@ -439,8 +446,16 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'google_api_access',
   'google_oauth',
   'home_dir_in_worktree',
+  // Encrypted credentials on this machine: local owner only, never recorded (doctor/checks/custody.ts).
+  'custody',
+  'mount_path_boundary',
+  'spend_hook',
+  // #13791: child safety alerts and requests the relay never got to the parent (doctor/checks/relay-parent-cards.ts).
+  'relay_parent_cards',
   // GBRA-108: cron commands that run gbrain without GBRAIN_HOME (doctor/checks/cron-gbrain-home.ts).
   'cron_gbrain_home',
+  // Names in a folder's .env that gbrain does not take (doctor/checks/folder-env-names.ts).
+  'folder_env_names',
   'index_audit',
   'npm_squat',
   'oauth_client_scope_health',
@@ -522,6 +537,7 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   'content_drift_sweep',
   'connector_account_mismatch',
   // GST-3216: owner identifiers and the owner page (doctor/checks/owner-identity.ts).
+  'brain_audience',
   'owner_identity',
   // #5157: queued jobs from before the v0.50 authority cutover block every worker.
   'legacy_job_authority',
@@ -672,6 +688,7 @@ export const PAGE_CHECK_LEVELS: ReadonlyMap<string, 'warn' | 'fail'> = new Map([
   ['dream_paid_loop', 'warn'],
   ['dream_write_deferred', 'warn'],
   ['embedding_restamp_stalled', 'warn'],
+  ['extract_health', 'fail'],
 ]);
 
 export const PAGE_CHECK_NAMES: ReadonlySet<string> = new Set(PAGE_CHECK_LEVELS.keys());

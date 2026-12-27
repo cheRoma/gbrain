@@ -1,7 +1,8 @@
-import { markNotAdmitted, verbError, opError, OperationError } from '../ops/contract.ts';
+import { markNotAdmitted, provesNotAdmitted, verbError, opError, OperationError } from '../ops/contract.ts';
 import type { Action } from '../agent-output.ts';
 import { isTerminalWriteState, isWriteErrorCode, type WriteErrorCode, type WriteReceipt } from './types.ts';
 import { pendingWriteHint } from './health.ts';
+import { wireWaitLeft } from './write-wait.ts';
 import { UNBOUND_COLLISION_MESSAGE, UNBOUND_PUBLICATION_MESSAGE } from './unbound-source.ts';
 import { isFrontmatterHoldMessage } from '../markdown.ts';
 import { fenceLocationFromMessage, fenceWhere } from '../fence-repair/refusal.ts';
@@ -128,6 +129,10 @@ export function writeFailureDiagnostic(code: string, message?: string | null): {
       reason: 'file_database_drift', message: 'The canonical file and database disagree. Neither copy was overwritten.',
       suggestion: 'On the source host, run gbrain sources reconcile <source> <slug> --brain <brain> --preview. Review and apply the resolved preview before retrying the original write with a new request_id. This is data repair, not an ownership or permission change.',
     };
+    if (message === 'The canonical file has an uncommitted local edit.') return {
+      reason: 'uncommitted_local_edit', message: 'The canonical file has an uncommitted local edit; neither copy was overwritten.',
+      suggestion: 'Finish or commit the local edit on the brain host, or preview gbrain sources reconcile <source> <slug> --brain <brain> --preview, then retry with a new request_id.',
+    };
     if (message === PENDING_IMPORT_MESSAGE) return {
       reason: 'pending_import', message: 'A committed Git change to the page\'s file has not been imported yet; neither copy was overwritten.',
       suggestion: `A refused remember is kept and replayed once by the first managed sync that imports the file; do not save it again. ${PENDING_IMPORT_OWNER}`
@@ -212,6 +217,8 @@ export function writeFailureDiagnostic(code: string, message?: string | null): {
   // #5575: a purged claim or page content is refused for good; the owner alone can clear its tombstone.
   if (code === 'purged_content') return { reason: code, message: 'This content was purged from this source and cannot be saved again.',
     suggestion: PURGED_SUGGESTION };
+  // GST-7048: trust_lowering_refused keeps its non-downgrading registry guidance on receipt reads.
+  if (code === 'trust_lowering_refused') return { reason: code, message: message ?? codeEntry(code)!.summary, suggestion: codeEntry(code)!.suggestion! };
   // Flip lane C: the receipt names the attempts, the limit and the SQLSTATE; the next step is the read-only writer status.
   if (code === 'write_interrupted' && message) return { reason: code, message,
     suggestion: 'Inspect the owner with gbrain sources writer status --source <source> --json (read-only), then submit the write again with a new request_id once the database is less loaded; a held sync file needs gbrain sources retry-held <source> and the same sync.' };
@@ -272,6 +279,14 @@ const MEMORY_REFUSAL_SUGGESTION: Record<string, string> = {
   replaces_duplicate: 'Forget the replaced fact if it is no longer true; the existing fact named here already says the new claim.',
 };
 
+/** A memory verb's `wait_ms` (wireWaitLeft), refused in the frozen v1 vocabulary. */
+export function memoryWaitLeft(value: unknown): (() => number) | undefined {
+  try { return wireWaitLeft(value); } catch (error) {
+    if (!(error instanceof OperationError)) throw error;
+    throw Object.assign(verbError('invalid_params', error.message, error.suggestion ?? ''), { canonical: 'invalid_write_wait', docs: error.docs });
+  }
+}
+
 /** Apply the frozen contract at the verb boundary for CLI and every transport. */
 export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
   try { return await run(); } catch (error) {
@@ -284,6 +299,7 @@ export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
       if (error.withdrawn) frozen.withdrawn = error.withdrawn;
       // GBRA-133: a pending import keeps its read-only status fix (a remember's renders `next: wait`), additively.
       if (frozen.detail === 'pending_import' && error.fix) Object.assign(frozen, { docs: error.docs, fix: error.fix });
+      if (error.reason === 'uncommitted_local_edit') Object.assign(frozen, { reason: 'uncommitted_local_edit', retryable: false, docs: error.docs ?? 'docs/guides/write-refusals.md#uncommitted_local_edit' });
       throw frozen;
     }
     // #5575: the frozen wire code stays invalid_params; the envelope's canonical code is purged_content.
@@ -306,6 +322,12 @@ export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
       Object.assign(fenced, { canonical: 'worktree_refreshing', docs: error.docs, fix: error.fix, retryable: true, requestId: error.requestId });
       throw markNotAdmitted(fenced);
     }
+    // GST-5715: pre-admission uncommitted local edit wait carries retryable: true + not_admitted: true + retry_after_ms.
+    if (error.code === 'source_changed' && error.reason === 'uncommitted_local_edit' && error.retryable === true && provesNotAdmitted(error)) {
+      const waiting = verbError('unavailable', error.message, error.suggestion ?? 'Retry the same request_id after retry_after_ms.', error.detail);
+      Object.assign(waiting, { canonical: 'source_changed', reason: 'uncommitted_local_edit', docs: error.docs, fix: error.fix, retryable: true, requestId: error.requestId });
+      throw markNotAdmitted(waiting);
+    }
     // GST-2492: a strict source that has no file to hold the fact (an exact page rule on a page-less entity) or cannot read
     // its access state refuses before admission; the frozen code stays and the canonical code, reason and fix ride along.
     if (error.code === 'git_home_required' || error.code === 'access_policy_pending') {
@@ -325,6 +347,12 @@ export async function runMemoryWrite<T>(run: () => Promise<T>): Promise<T> {
       const secret = verbError('invalid_params', error.message, error.suggestion ?? 'Remove the secret and send the write again with a new request_id.');
       Object.assign(secret, { canonical: 'secret_in_write', docs: error.docs, why: error.why, detail: error.detail });
       throw secret;
+    }
+    // A withdrawal that needs the owner's typed code keeps the frozen scope_denied; the canonical code and the owner's step ride along.
+    if (error.code === 'policy_confirm_required') {
+      const owner = verbError('scope_denied', error.message, error.suggestion ?? 'Ask the owner; do not retry.', error.detail);
+      Object.assign(owner, { canonical: 'policy_confirm_required', reason: error.reason, docs: error.docs, fix: error.fix });
+      throw markNotAdmitted(owner);
     }
     // GBRA-585: an entity page this connection cannot read or write keeps the frozen code; page_not_found is the canonical
     // code (a caller refusal, not an outage, so no doctor step), and the next step is the save this connection can make.
@@ -369,11 +397,20 @@ export function frozenVerbWriteError(receipt: WriteReceipt, reason?: WriteErrorC
     message: `The write did not finish: it ended with ${failure.reason} after Git commit ${landed.git_commit.slice(0, 12)} took its file change, and the database has not recorded it.`,
     suggestion: 'Git holds the change, and the next sync of the source imports it. Read the target before writing again: an append submitted again with a new request_id '
       + `adds its text twice, while a forget submitted again records its withdrawal without a second commit. ${failure.suggestion}` } : failure;
+  // Loop 3 #9: a retained replayable remember (pinned entity_slug) refused pending_import must NOT append the contradictory "Submit with a new request_id" trailer;
+  // an unpinned remember (entity_slug == null) is NOT eligible for automatic sync replay and MUST tell the caller to resubmit with a new request_id.
+  const rememberTarget = receipt.target;
+  const retainedReplayableRemember = !pending && rememberTarget !== undefined && diagnostic.reason === 'pending_import' && typeof rememberTarget.entity_slug === 'string';
+  const unpinnedPendingRemember = !pending && rememberTarget !== undefined && diagnostic.reason === 'pending_import' && typeof rememberTarget.entity_slug !== 'string';
   const suggestion = pending
     ? pendingWriteHint(receipt)
     : receipt.state === 'cancelled'
         ? 'This request was cancelled. Submit a new request_id only if you want to make a new write.'
-        : `${diagnostic.suggestion} Submit any corrected write with a new request_id. Reusing this request_id returns the same ${receipt.state === 'conflict' ? 'conflict' : 'outcome'}.`;
+        : retainedReplayableRemember
+            ? diagnostic.suggestion
+            : unpinnedPendingRemember
+                ? `${PENDING_IMPORT_OWNER} This remember has no pinned entity page so it is not eligible for automatic sync replay; inspect gbrain repair failed-writes or resubmit with a new request_id after sync imports the file.`
+                : `${diagnostic.suggestion} Submit any corrected write with a new request_id. Reusing this request_id returns the same ${receipt.state === 'conflict' ? 'conflict' : 'outcome'}.`;
   const error = verbError(code,
     pending ? 'The write is accepted and awaiting completion; it is not committed.' : diagnostic.message,
     suggestion);

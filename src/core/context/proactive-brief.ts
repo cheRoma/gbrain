@@ -33,6 +33,7 @@ import { MIN_ALIAS_LENGTH, isCommonAliasWord } from '../mentions/aliases.ts';
 import { extractCandidatesFromWindow, isCommonCapitalizedWord, isStopword } from './entity-salience.ts';
 import { resolveEntitiesToPointers, type ReflexPointer } from './retrieval-reflex.ts';
 import { TURN_CONTEXT_ENVELOPE } from './turn-context.ts';
+import { BRIEF_HEADER, BRIEF_PULL_HEADER } from './pack-headings.ts';
 
 export const PROACTIVE_BRIEF_KEY = 'context.proactive_brief';
 export const BRIEF_MAX_ITEMS = 3;
@@ -46,8 +47,7 @@ export const BRIEF_MAX_COUNTERPARTIES = 2;
 export const BRIEF_SOURCE_STALE_MS = 24 * 60 * 60 * 1000;
 /** A page edit or timeline entry older than this (recorded, or dated) is not a recent change. */
 export const BRIEF_EDIT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-export const BRIEF_HEADER = '## Before you start';
-export const BRIEF_PULL_HEADER = '## Before you start (pulled on request)';
+export { BRIEF_HEADER, BRIEF_PULL_HEADER };
 /** Brief work stops this long into a turn_context request (of its 400ms server budget; the legacy block runs first). */
 export const TURN_BRIEF_CUTOFF_MS = 300;
 /** Brief work stops this long into a SessionStart context_pack request (the pack runs first under its 600ms deadline; the IPC backstop is 800ms). */
@@ -451,7 +451,7 @@ async function changeItem(engine: BrainEngine, cp: BriefCounterparty, skipFactId
     activeOnly: true,
     limit: 5,
     ...(opts.includePrivate ? {} : { visibility: ['world'], excludePrivate: true }),
-    ...(opts.eligibility ? { eligibility: opts.eligibility } : {}),
+    eligibility: opts.eligibility ?? {},
   });
   const row = rows.find((r) => !skipFactIds.has(Number(r.id)));
   if (!row) return null;
@@ -494,11 +494,11 @@ async function editItem(engine: BrainEngine, cp: BriefCounterparty, clock: Brief
   const [entries, versions] = await Promise.all([
     engine.executeRaw<{ id: number; date: string; summary: string; detail: string; created_at: string | Date }>(
       `SELECT te.id, te.date::text AS date, te.summary, te.detail, te.created_at FROM timeline_entries te
-        WHERE te.page_id = $1 AND te.created_at >= $2::timestamptz AND te.date >= $2::timestamptz::date
+        WHERE te.page_id = $1 AND te.created_at >= $2::timestamptz AND te.date >= ($2::timestamptz AT TIME ZONE 'UTC')::date
           AND ${opts.includePrivate ? 'TRUE' : opts.forCaller ? privateTimelineEventFilterForCaller('te') : privateTimelineEventFilterFragment('te')}
           AND ${projectionEligibleSql('timeline_entries', 'te', opts.eligibility)}
         ORDER BY te.created_at DESC, te.date DESC, te.id DESC LIMIT 1`,
-      [pg.id, since],
+      [pg.id, since], opts.includePrivate ? undefined : { jitOff: true },
     ),
     pg.compiled_truth === null ? Promise.resolve([]) : engine.executeRaw<{ id: number; compiled_truth: string | null; timeline: string | null; snapshot_at: string | Date; is_deleted: boolean }>(
       `SELECT v.id, CASE WHEN octet_length(v.compiled_truth) + octet_length(COALESCE(v.timeline, '')) <= $3 THEN v.compiled_truth END AS compiled_truth,

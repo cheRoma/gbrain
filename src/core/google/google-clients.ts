@@ -23,21 +23,22 @@
 import { CredentialError } from '../creds/errors.ts';
 import type { GoogleAccessProvider } from './access.ts';
 import { apiEnableLink, projectNumberFromClientId } from '../creds/providers/google.ts';
+import { abortableSleep } from '../embed-retry.ts';
 import { parseRetryAfterMs } from '../github-source.ts';
 import { readBoundedHttpBody } from '../guarded-http.ts';
 import {
   bareAddress,
   DEFAULT_CALENDAR_ID,
   GOOGLE_SERVICE_API,
+  isExcludedGmailMessage,
+  isUnsentGmailDraft,
   splitAddressList,
-  type GoogleService,
   type CalendarEventData,
   type ContactData,
   type GmailMessageMeta,
   type GmailThreadData,
 } from './types.ts';
-import { htmlToText, trimQuotedReply } from './google-render.ts';
-import { truncateUtf8 } from '../text-safe.ts';
+import { fitThreadBodies, messageBody, type BodyPiece } from './google-render.ts';
 import { GMAIL_MIME_LIMITS, gmailPartHeader, inspectGmailAttachments, walkGmailMime, type GmailMimePart } from './attachment-receipts.ts';
 import { calendarBaseUrl, gmailBaseUrl, peopleBaseUrl } from './base-url.ts';
 
@@ -60,6 +61,33 @@ const DEFAULT_RETRIES = 2;
  * succeeded.
  */
 const DEFAULT_RATE_LIMIT_RETRIES = 6;
+
+const DEFAULT_TRANSIENT_RETRIES = 3;
+
+const TRANSIENT_BACKOFF_CAP_MS = 16_000;
+
+const TRANSIENT_HTTP_STATUSES = new Set([500, 502, 503, 504]);
+
+const TRANSIENT_NETWORK_CODES = /^(ECONNRESET|ECONNREFUSED|ECONNABORTED|EPIPE|ETIMEDOUT|ESOCKETTIMEDOUT|EAI_AGAIN|DNS_ETIMEOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|UND_ERR_BODY_TIMEOUT|UND_ERR_SOCKET)$/;
+
+export function transientBackoffMs(attempt: number): number {
+  const base = Math.min(TRANSIENT_BACKOFF_CAP_MS, 2 ** attempt * 1_000);
+  const half = base / 2;
+  return Math.round(half + Math.random() * half);
+}
+
+export function isTransientNetworkError(e: unknown): boolean {
+  let cur: unknown = e;
+  for (let depth = 0; depth < 5 && cur !== undefined && cur !== null; depth++) {
+    const obj = cur as { code?: unknown; name?: unknown; cause?: unknown };
+    if (obj.name === 'AbortError' || obj.name === 'RetryAbortError') return false;
+    if (typeof obj.code === 'string' && TRANSIENT_NETWORK_CODES.test(obj.code)) return true;
+    if (obj.name === 'TimeoutError') return true;
+    cur = obj.cause;
+  }
+  const msg = e instanceof Error ? e.message : String(e);
+  return /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|EPIPE)\b|socket connection was closed unexpectedly|socket hang up|fetch failed/i.test(msg);
+}
 
 /** Backoff ceiling for a rate-limit retry with no Retry-After header. */
 const RATE_LIMIT_BACKOFF_CAP_MS = 60_000;
@@ -86,7 +114,7 @@ interface GoogleErrorBody {
   };
 }
 
-type ApiHint = 'gmail' | 'calendar-json' | 'people';
+export type ApiHint = 'gmail' | 'calendar-json' | 'people' | 'drive';
 
 /** Shared request core with auth, refresh-retry, and rate-limit handling. */
 export class GoogleApiClient {
@@ -101,37 +129,53 @@ export class GoogleApiClient {
   async fetchJSON<T>(
     url: string,
     apiHint: ApiHint,
-    opts: { signal?: AbortSignal; retries?: number; rateLimitRetries?: number; maxResponseBytes?: number } = {},
+    opts: { signal?: AbortSignal; retries?: number; rateLimitRetries?: number; transientRetries?: number; maxResponseBytes?: number } = {},
   ): Promise<T> {
     const retries = opts.retries ?? DEFAULT_RETRIES;
-    // Rate-limit-class failures get their OWN (larger) retry budget — see
-    // the class doc comment. The shared `attempt` counter is bounded by
-    // whichever budget is larger; each branch below still checks its own
-    // budget, so a plain 401 exhausts at `retries` exactly as before.
+    // Track auth-refresh, rate-limit, and transient 5xx/network retries
+    // independently so transient faults never exhaust the 401 refresh budget.
     const rateLimitRetries = opts.rateLimitRetries ?? DEFAULT_RATE_LIMIT_RETRIES;
-    const maxAttempt = Math.max(retries, rateLimitRetries);
-    for (let attempt = 0; attempt <= maxAttempt; attempt++) {
+    const transientRetries = opts.transientRetries ?? DEFAULT_TRANSIENT_RETRIES;
+    let authAttempts = 0;
+    let rateLimitAttempts = 0;
+    let transientAttempts = 0;
+    for (;;) {
       const token = await this.tokens.getAccessToken();
-      const res = await this.fetchImpl(url, {
-        redirect: 'manual',
-        headers: { authorization: `Bearer ${token}` },
-        ...(opts.signal ? { signal: opts.signal } : {}),
-      });
-      const readJSON = () => opts.maxResponseBytes
-        ? readBoundedHttpBody(new Response(res.body), opts.maxResponseBytes, opts.signal ?? new AbortController().signal)
+      let res: Response;
+      const readJSON = (response: Response) => opts.maxResponseBytes
+        ? readBoundedHttpBody(new Response(response.body), opts.maxResponseBytes, opts.signal ?? new AbortController().signal)
           .then(bytes => JSON.parse(bytes.toString('utf8')))
-        : res.json();
-      if (res.ok) return (await readJSON()) as T;
+        : response.json();
+      try {
+        res = await this.fetchImpl(url, {
+          redirect: 'manual',
+          headers: { authorization: `Bearer ${token}` },
+          ...(opts.signal ? { signal: opts.signal } : {}),
+        });
+        if (res.ok) return (await readJSON(res)) as T;
+      } catch (e) {
+        if (opts.signal?.aborted || transientAttempts >= transientRetries || !isTransientNetworkError(e)) throw e;
+        const waitMs = transientBackoffMs(transientAttempts);
+        transientAttempts++;
+        this.log(
+          `[google] ${e instanceof Error ? e.message : String(e)} on ${apiHint}; retrying in ${Math.round(waitMs / 1000)}s ` +
+            `(transient, attempt ${transientAttempts}/${transientRetries})`,
+        );
+        await abortableSleep(waitMs, opts.signal);
+        if (opts.signal?.aborted) opts.signal.throwIfAborted();
+        continue;
+      }
       if (res.status >= 300 && res.status < 400) {
         throw new CredentialError('upstream', `: HTTP ${res.status} redirect rejected on ${apiHint}`);
       }
 
-      if (res.status === 401 && attempt < retries) {
+      if (res.status === 401 && authAttempts < retries) {
+        authAttempts++;
         this.log('[google] HTTP 401; refreshing access token');
         await this.tokens.forceRefresh();
         continue;
       }
-      const body = (await readJSON().catch(() => ({}))) as GoogleErrorBody;
+      const body = (await readJSON(res).catch(() => ({}))) as GoogleErrorBody;
       if (res.status === 403) {
         const reason = body.error?.errors?.[0]?.reason ?? '';
         const msg = body.error?.message ?? '';
@@ -149,19 +193,29 @@ export class GoogleApiClient {
         }
       }
       if (res.status === 403 || res.status === 429) {
-        const waitMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? rateLimitBackoffMs(attempt);
-        if (attempt < rateLimitRetries) {
+        const waitMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? rateLimitBackoffMs(rateLimitAttempts);
+        if (rateLimitAttempts < rateLimitRetries) {
+          rateLimitAttempts++;
           this.log(
             `[google] HTTP ${res.status}; retrying in ${Math.round(waitMs / 1000)}s ` +
-              `(rate limit, attempt ${attempt + 1}/${rateLimitRetries})`,
+              `(rate limit, attempt ${rateLimitAttempts}/${rateLimitRetries})`,
           );
-          await new Promise<void>((resolve) => {
-            const t = setTimeout(resolve, waitMs);
-            opts.signal?.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
-          });
+          await abortableSleep(waitMs, opts.signal);
+          if (opts.signal?.aborted) opts.signal.throwIfAborted();
           continue;
         }
         throw new CredentialError('rate_limited', undefined, `HTTP ${res.status} on ${url}`);
+      }
+      if (TRANSIENT_HTTP_STATUSES.has(res.status) && transientAttempts < transientRetries) {
+        const waitMs = parseRetryAfterMs(res.headers.get('retry-after')) ?? transientBackoffMs(transientAttempts);
+        transientAttempts++;
+        this.log(
+          `[google] HTTP ${res.status} on ${apiHint}; retrying in ${Math.round(waitMs / 1000)}s ` +
+            `(transient, attempt ${transientAttempts}/${transientRetries})`,
+        );
+        await abortableSleep(waitMs, opts.signal);
+        if (opts.signal?.aborted) opts.signal.throwIfAborted();
+        continue;
       }
       // 404 / 410 surface to callers — cursor-expiry handling is theirs.
       if (res.status === 404 || res.status === 410) {
@@ -219,7 +273,9 @@ export class GoogleApiClient {
   }
 }
 
-const SERVICE_FOR_HINT: Record<ApiHint, GoogleService> = { gmail: 'gmail', 'calendar-json': 'calendar', people: 'contacts' };
+const API_FOR_HINT: Record<ApiHint, { api: string; title: string }> = {
+  gmail: GOOGLE_SERVICE_API.gmail, 'calendar-json': GOOGLE_SERVICE_API.calendar, people: GOOGLE_SERVICE_API.contacts, drive: { api: 'drive.googleapis.com', title: 'Google Drive API' },
+};
 
 /** Only a Google Cloud console link is relayed from an error body; anything else falls back to the derived link. */
 function consoleUrl(value: unknown): string | null {
@@ -253,7 +309,7 @@ function googleApiDisabledError(body: GoogleErrorBody, apiHint: ApiHint, clientI
   const messageUrl = consoleUrl(body.error?.message?.match(/https:\/\/\S+/)?.[0]?.replace(/[.,;)]+$/, ''));
   const consumer = text('consumer')?.replace(/^projects\//, '') ?? text('containerInfo');
   const project = consumer ?? body.error?.message?.match(/in project (\d+)/)?.[1] ?? (clientId ? projectNumberFromClientId(clientId) : null);
-  const fallback = GOOGLE_SERVICE_API[SERVICE_FOR_HINT[apiHint]];
+  const fallback = API_FOR_HINT[apiHint];
   return new GoogleApiDisabledError(text('service') ?? fallback.api, text('serviceTitle') ?? fallback.title, project,
     consoleUrl(metadata.activationUrl) ?? helpUrl ?? messageUrl ?? apiEnableLink(apiHint, clientId));
 }
@@ -354,31 +410,39 @@ function decodeB64Url(data: string): string {
   }
 }
 
-/** MIME walk: prefer text/plain, fall back to text/html (caller strips). */
-export function extractBody(part: RawGmailPart | undefined): { text: string; isHtml: boolean } {
-  if (!part) return { text: '', isHtml: false };
-  let html: string | null = null;
-  const attachmentPaths: string[] = [];
-  for (const { part: p, path } of walkGmailMime(part).parts) {
-    if (attachmentPaths.some(parent => path.startsWith(`${parent}.`))) continue;
-    if (p.filename || p.mimeType === 'message/rfc822' || /^attachment\b/i.test(partHeader(p, 'Content-Disposition'))) {
-      attachmentPaths.push(path);
-      continue;
-    }
-    if (p.mimeType === 'text/plain' && p.body?.data) {
-      const plain = decodeB64Url(p.body.data);
-      // A text/plain part that is itself an HTML document is markup: flag it so
-      // the caller strips it instead of storing raw tags and CSS as the body.
-      return { text: plain, isHtml: /^\s*(<!doctype\s|<html[\s>]|<head[\s>])/i.test(plain) };
-    }
-    if (p.mimeType === 'text/html' && p.body?.data && html === null) {
-      html = decodeB64Url(p.body.data);
-    }
+/** A text part's own body. Blank ones carry nothing, so they never win over a sibling that does. */
+function bodyPiece(p: GmailMimePart): BodyPiece[] {
+  if ((p.mimeType !== 'text/plain' && p.mimeType !== 'text/html') || !p.body?.data) return [];
+  const text = decodeB64Url(p.body.data);
+  if (!text.trim()) return [];
+  // A text/plain part that is itself an HTML document is markup: flag it so
+  // the caller strips it instead of storing raw tags and CSS as the body.
+  return [{ text, isHtml: p.mimeType === 'text/html' || /^\s*(<!doctype\s|<html[\s>]|<head[\s>])/i.test(text) }];
+}
+
+/**
+ * A message's own text, attachments and attached messages left out. Text split
+ * around inline attachments arrives as several parts, all kept in order
+ * (#13077); the children of a multipart/alternative are versions of one text,
+ * so one is taken, plain over HTML. HTML is returned raw for `messageBody`.
+ */
+export function extractBody(part: RawGmailPart | undefined): BodyPiece[] {
+  if (!part) return [];
+  const below = new Map<string, BodyPiece[][]>();
+  let pieces: BodyPiece[] = [];
+  // Children come after their parent in the walk, so reversed they are resolved first and the root last.
+  for (const { part: p, path } of walkGmailMime(part).parts.toReversed()) {
+    const children = below.get(path) ?? [];
+    const attached = p.filename || (typeof p.mimeType === 'string' && p.mimeType.startsWith('message/')) || /^attachment\b/i.test(partHeader(p, 'Content-Disposition'));
+    if (attached) pieces = [];
+    else if (p.mimeType === 'multipart/alternative') pieces = children.find((c) => c.length > 0 && !c.some((x) => x.isHtml)) ?? children.find((c) => c.length > 0) ?? [];
+    else pieces = [...bodyPiece(p), ...children.flat()];
+    const parent = path.slice(0, Math.max(0, path.lastIndexOf('.')));
+    below.set(parent, [pieces, ...(below.get(parent) ?? [])]);
   }
-  if (html !== null) return { text: html, isHtml: true };
+  if (pieces.length > 0) return pieces;
   // Single-part messages sometimes carry data at the top level with no mimeType match.
-  if (!part.mimeType && !part.filename && part.body?.data) return { text: decodeB64Url(part.body.data), isHtml: false };
-  return { text: '', isHtml: false };
+  return !part.mimeType && !part.filename && part.body?.data ? [{ text: decodeB64Url(part.body.data), isHtml: false }] : [];
 }
 
 /**
@@ -509,7 +573,7 @@ export class GmailClient extends GoogleApiClient {
   async getThread(
     threadId: string,
     account: string,
-    opts: { signal?: AbortSignal; bodyCapChars?: number; metadataOnly?: boolean } = {},
+    opts: { signal?: AbortSignal; metadataOnly?: boolean } = {},
   ): Promise<GmailThreadData> {
     let fields = '';
     if (opts.metadataOnly) {
@@ -524,25 +588,36 @@ export class GmailClient extends GoogleApiClient {
       'gmail',
       opts.metadataOnly ? { ...opts, maxResponseBytes: 2 * 1024 * 1024 } : opts,
     );
-    const cap = opts.bodyCapChars ?? 8_000;
     if (opts.metadataOnly && (typeof raw.id !== 'string' || !raw.id || !Array.isArray(raw.messages) || !raw.messages.length ||
       raw.messages.some(m => !m || typeof m.id !== 'string' || !/^[A-Za-z0-9]{1,128}$/.test(m.id)) ||
       new Set(raw.messages.map(m => m.id)).size !== raw.messages.length)) {
       throw new Error('Gmail returned malformed thread identities; historical metadata was preserved.');
     }
     const normalizedThreadId = typeof raw.id === 'string' && raw.id ? raw.id : threadId;
+    const allRawMessages = raw.messages ?? [];
+    const rawMessages = opts.metadataOnly
+      ? allRawMessages
+      : allRawMessages.filter((m) => !isExcludedGmailMessage(m.labelIds ?? []));
+    const excludedMessageCount = allRawMessages.length - rawMessages.length;
+    let pathAnchor: { internalDateMs: number; subject: string } | undefined;
+    if (!opts.metadataOnly && excludedMessageCount > 0 && rawMessages.length > 0) {
+      let earliestMs = Infinity;
+      let earliestSubject = '';
+      for (const m of allRawMessages) {
+        if (isUnsentGmailDraft(m.labelIds ?? [])) continue;
+        const ms = Number(m.internalDate ?? 0);
+        if (ms < earliestMs) {
+          earliestMs = ms;
+          earliestSubject = header(m, 'Subject');
+        }
+      }
+      if (Number.isFinite(earliestMs)) pathAnchor = { internalDateMs: earliestMs, subject: earliestSubject };
+    }
     let receiptBudget: number = GMAIL_MIME_LIMITS.receiptBytes;
-    const messages: GmailMessageMeta[] = (raw.messages ?? []).map((m, index) => {
+    const messages: GmailMessageMeta[] = rawMessages.map((m, index) => {
       const messageId = typeof m.id === 'string' && m.id ? m.id : `missing:${threadId}:${index}`;
       const fromRaw = header(m, 'From');
-      const { text: rawText, isHtml } = opts.metadataOnly ? { text: '', isHtml: false } : extractBody(m.payload);
-      // Pre-truncate before conversion: only the first `cap` output chars
-      // survive, so a multi-hundred-KB marketing email must not pay ~15
-      // full-body regex passes in htmlToText inside the per-thread hot loop.
-      const text = truncateUtf8(rawText, cap * 16);
-      let bodyText = isHtml ? htmlToText(text) : text;
-      bodyText = trimQuotedReply(bodyText);
-      if (bodyText.length > cap) bodyText = truncateUtf8(bodyText, cap) + '\n[truncated]';
+      const bodyText = opts.metadataOnly ? '' : messageBody(extractBody(m.payload));
       const internalDateMs = Number(m.internalDate ?? 0);
       const attachmentInspection = inspectGmailAttachments(m.payload, account, messageId, receiptBudget);
       receiptBudget -= Buffer.byteLength(JSON.stringify(attachmentInspection));
@@ -567,8 +642,15 @@ export class GmailClient extends GoogleApiClient {
         attachmentInspection,
       };
     });
+    fitThreadBodies(messages);
     messages.sort((a, b) => a.internalDateMs - b.internalDateMs);
-    return { threadId: normalizedThreadId, account, messages };
+    return {
+      threadId: normalizedThreadId,
+      account,
+      messages,
+      ...(excludedMessageCount > 0 ? { excludedMessageCount } : {}),
+      ...(pathAnchor ? { pathAnchor } : {}),
+    };
   }
 }
 

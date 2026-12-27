@@ -40,8 +40,9 @@
 import type { BrainEngine, FactInsertStatus, NewFact } from '../engine.ts';
 import { maintenanceTransaction } from '../persistence/attribution.ts';
 import { recordTaintEdges } from '../trust/taint.ts';
-import type { TaintInput, WriteTrust } from '../trust/tier.ts';
+import { compareTrust, guessKeepsFact, storedTrustTier, type TaintInput, type WriteTrust } from '../trust/tier.ts';
 import { recordFlaggedRow, type GatedRowDecision } from '../write-gate-store.ts';
+import { isConnectorPage } from './connector-pages.ts';
 import { supersededValidUntil } from './supersede-interval.ts';
 
 /**
@@ -138,7 +139,8 @@ export async function writeSingleFact(
   const resolutionSource = resolved?.source ?? null;
 
   const { isFactWithdrawn } = await import('./withdrawal.ts');
-  if (await isFactWithdrawn(engine, sourceId, visibility, factText, resolvedSlug)) {
+  // Its callers are automatic, so a claim forgotten or purged at any visibility stays out.
+  if (await isFactWithdrawn(engine, sourceId, null, factText, resolvedSlug)) {
     const { factWithdrawnRefusal } = await import('./single-prepare.ts');
     throw await factWithdrawnRefusal(engine, sourceId, { fact: factText, kind, visibility, entity_slug: resolvedSlug },
       { excludePrivate: await resolveExcludePrivatePages(engine, input.remote), remote: input.remote !== false });
@@ -193,7 +195,17 @@ export async function writeSingleFact(
       degraded_dedup: degradedDedup,
     };
   }
-  if (decision.status === 'superseded') supersedeId = decision.candidate!.id;
+  // As for remember: a fact taken from less trusted text ends no more trusted one, and a guess ends nothing the user said.
+  const kept = decision.status === 'superseded' && input.derivation !== undefined
+    && (compareTrust(input.derivation.trust.tier, storedTrustTier(decision.candidate!.trust_tier)) < 0
+      || guessKeepsFact(input.derivation.trust.origin?.content_origin, decision.candidate!.write_origin));
+  if (decision.status === 'superseded' && !kept) supersedeId = decision.candidate!.id;
+  const contest = async (id: number | undefined): Promise<void> => {
+    if (!kept || id === undefined) return;
+    const { recordContestedFact } = await import('../trust/supersede-handlers.ts');
+    await recordContestedFact(engine, { sourceId, oldId: Number(decision.candidate!.id), oldTier: storedTrustTier(decision.candidate!.trust_tier),
+      newId: Number(id), newTier: input.derivation!.trust.tier, guard: 'derived_fact' });
+  };
 
   const newFact: NewFact = {
     fact: factText,
@@ -215,10 +227,12 @@ export async function writeSingleFact(
   const localPath = resolvedSlug ? await lookupSourceLocalPath(engine, sourceId) : null;
   const fenceable = resolvedSlug !== null && localPath !== null;
 
+  /** A row of the page's own `## Facts` table that this fact replaces: struck there once the new row exists. */
+  let strikeId: number | null = null;
   if (fenceable) {
     const result = await writeFactsToFence(
       engine,
-      { sourceId, localPath, slug: resolvedSlug, resolutionSource },
+      { sourceId, localPath, slug: resolvedSlug, resolutionSource, besideText: true },
       [
         {
           fact: factText,
@@ -250,15 +264,16 @@ export async function writeSingleFact(
     if (!result.stubGuardBlocked && !result.legacyFallback && !result.targetUnresolvable) {
       const newId = result.ids[0];
       if (supersedeId !== null && newId !== undefined) {
-        await expireSuperseded(engine, supersedeId, newId);
+        const superseded = await expireSuperseded(engine, supersedeId, newId);
         return {
           id: newId,
-          status: 'superseded',
+          status: superseded ? 'superseded' : 'inserted',
           entity_slug: resolvedSlug,
           valid_until: validUntil,
           degraded_dedup: degradedDedup,
         };
       }
+      await contest(newId);
       return {
         id: newId,
         status: 'inserted',
@@ -271,6 +286,9 @@ export async function writeSingleFact(
     // defensive null-localPath echo) / targetUnresolvable (#4204: source
     // tree unusable) → DB-only path below.
   }
+  // The insert below expires a replaced fact in the facts table only. On a page a connector writes, the page's own table
+  // can still hold that row, so it is struck there too, whether or not gbrain writes files.
+  if (supersedeId !== null && resolvedSlug !== null && await isConnectorPage(engine, sourceId, resolvedSlug)) { strikeId = supersedeId; supersedeId = null; }
 
   const inserted = await maintenanceTransaction(engine, async tx => {
     const row = await tx.insertFact(newFact, { // gbrain-allow-direct-insert: writeSingleFact legacy path for unparented / thin-client / stub-guarded facts (mirrors the pipeline's fallback buckets)
@@ -281,6 +299,9 @@ export async function writeSingleFact(
     if (row.status !== 'duplicate' && input.gate) await recordFlaggedRow(tx, input.gate, { table: 'facts', id: row.id, sourceId });
     return row;
   }, input.derivation?.trust);
+
+  if (strikeId !== null && await expireSuperseded(engine, strikeId, inserted.id)) supersedeId = strikeId;
+  if (inserted.status !== 'duplicate') await contest(inserted.id);
 
   return {
     id: inserted.id,
@@ -300,7 +321,8 @@ export async function writeSingleFact(
  * written; a partial supersede is an audit gap, not data loss — but a
  * failure is logged with both ids, never swallowed.
  */
-async function expireSuperseded(engine: BrainEngine, oldId: number, newId: number): Promise<void> {
+/** Supersede audit link (exported for the Exact-21 caller capture test). */
+export async function expireSuperseded(engine: BrainEngine, oldId: number, newId: number): Promise<boolean> {
   const report = (step: string, err: unknown) => console.warn(
     `[facts.supersede] FACTS_SUPERSEDE_BOOKKEEPING_FAILED: ${step} for fact ${oldId} -> ${newId}: ${err instanceof Error ? err.message : String(err)}`,
   );
@@ -311,13 +333,10 @@ async function expireSuperseded(engine: BrainEngine, oldId: number, newId: numbe
          FROM facts n, facts o WHERE n.id = $1 AND o.id = $2`, [newId, oldId]);
     const rowNum = replacement?.same_page && replacement.row_num !== null ? Number(replacement.row_num) : null;
     const validUntil = replacement ? supersededValidUntil({ valid_from: replacement.old_from, valid_until: replacement.old_until }, replacement.valid_from == null ? null : new Date(replacement.valid_from)) : new Date();
-    await forgetFactInFence(engine, oldId, { supersededBy: { rowNum, validUntil } });
+    const res = await forgetFactInFence(engine, oldId, { supersededBy: { rowNum, validUntil, factId: newId } });
+    return res.ok;
   } catch (err) {
     report('fence strike', err);
-  }
-  try {
-    await maintenanceTransaction(engine, tx => tx.executeRaw(`UPDATE facts SET superseded_by = $1 WHERE id = $2`, [newId, oldId]));
-  } catch (err) {
-    report('superseded_by link', err);
+    return false;
   }
 }

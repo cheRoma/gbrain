@@ -12,6 +12,7 @@ import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { resetPgliteState } from './helpers/reset-pglite.ts';
 import { runPhaseLinkChat, deriveProjectFromSlug } from '../src/core/cycle/link-chat.ts';
 import { findOrphans } from '../src/commands/orphans.ts';
+import { runCycle } from '../src/core/cycle.ts';
 
 let engine: PGLiteEngine;
 
@@ -67,6 +68,37 @@ describe('deriveProjectFromSlug', () => {
 });
 
 describe('runPhaseLinkChat', () => {
+  test.each(['explicit', 'directory', 'default'] as const)('cycle source isolation (%s) keeps another source untouched', async (mode) => {
+    await engine.setConfig('cycle.link_chat.enabled', 'true');
+    await engine.executeRaw(
+      'INSERT INTO sources (id, name, local_path) VALUES ($1, $2, $3)',
+      ['alpha', 'alpha', '/tmp/link-chat-alpha'],
+    );
+    const slug = 'chat/2026-12-27-widget-app-aabbccdd';
+    for (const sourceId of ['alpha', 'default']) {
+      await engine.putPage(slug, {
+        type: 'note', title: 'Source-local capture', compiled_truth: 'A project decision.',
+        timeline: '', frontmatter: {},
+      }, { sourceId });
+    }
+    const selected = mode === 'default' ? 'default' : 'alpha';
+    const other = selected === 'alpha' ? 'default' : 'alpha';
+    const report = await runCycle(engine, {
+      brainDir: mode === 'directory' ? '/tmp/link-chat-alpha' : null,
+      ...(mode === 'directory' ? {} : { sourceId: selected }),
+      phases: ['link_chat'],
+    });
+    const result = report.phases.find((phase) => phase.phase === 'link_chat');
+    expect(result?.status).toBe('ok');
+    expect(await engine.getPage('projects/widget-app/_index', { sourceId: other })).toBeNull();
+    expect(await engine.getBacklinks(slug, { sourceId: other })).toEqual([]);
+    expect(await engine.getPage('projects/widget-app/_index', { sourceId: selected })).not.toBeNull();
+    expect((await engine.getBacklinks(slug, { sourceId: selected })).map((link) => link.from_slug))
+      .toEqual(['projects/widget-app/_index']);
+    expect(result?.details?.linked).toBe(1);
+    expect(Object.keys(result?.details?.per_source as Record<string, unknown>)).toEqual([selected]);
+  });
+
   test('links OpenCode parts into the existing hub once and ignores non-project captures', async () => {
     await engine.setConfig('cycle.link_chat.enabled', 'true');
     await engine.putPage('projects/widget-app/index', {

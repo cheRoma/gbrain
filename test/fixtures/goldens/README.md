@@ -52,8 +52,12 @@ reproduce byte for byte. Each file is written by `test/helpers/golden.ts` as
   registry maximum (as the package version is `<version>`), so a migration renumber does
   not regenerate these files; `expectSchemaLatestMatchesRegistry` asserts the raw report
   names the registry maximum (`test/doctor-json-golden-latest.test.ts` pins both).
+  Receipt-storage `used_bytes` is `<volatile>`, and the message's `holds N reserved bytes`
+  becomes `holds <reserved-bytes> reserved bytes`: receipts contain temp-home paths, so
+  their byte count varies with the host's temp-directory path length.
   stderr lines are kept, except the read heartbeat's `still reading ... (N s so far)`
-  lines, which only a slow runner prints.
+  lines and the human doctor's timed `[doctor.db_checks]` progress lines (a check name,
+  or a long scan's note ending in `…`), which only a slow runner prints.
 - `doctor/early-stop-*.json` (`test/doctor-early-stop-golden.serial.test.ts`,
   `doctor-checks-v1`): `buildChecks` null-engine, `--fast`, connect-error and
   getStats-failure early stops.

@@ -39,7 +39,7 @@ f="$(mktemp)" && curl -fsSL https://raw.githubusercontent.com/garrytan/gbrain/st
 ```
 
 <a id="no-unzip"></a>
-**No `unzip` and no package manager (Linux):** fetch Bun's npm tarball with `curl` + `tar` (set `arch=$arch-musl` on Alpine, `arch=x64-baseline` without AVX2; use `~/.bash_profile` / `~/.zprofile` when `~/.profile` is skipped; never `npm install -g bun`):
+**No `unzip` and no package manager (Linux):** fetch Bun's npm tarball with `curl` + `tar` (on Alpine set `arch=$arch-musl` and run `apk add coreutils`, `arch=x64-baseline` without AVX2; use `~/.bash_profile` / `~/.zprofile` when `~/.profile` is skipped; never `npm install -g bun`):
 
 ```bash
 arch=$(uname -m); [ "$arch" = x86_64 ] && arch=x64; [ "$arch" = arm64 ] && arch=aarch64
@@ -107,6 +107,8 @@ Estimated downstream input cost of the retrieved payload @ 10K queries/mo:
 
 Downstream input cost only (embeddings, reranking, expansion, and synthesis are separate; semantic caching is off).
 
+**Opt-in usage telemetry (if unanswered):** When `init` or `setup` emits the `telemetry` decision in `first_run_decisions`, ask the 2-step question once in the install reply without blocking memory setup—Step 1 discloses what is sent and offers `A) Help gbrain get better! (recommended)` (`gbrain telemetry community`) or `B) No thanks`; if B, ask Step 2 (`Anonymous mode sends the same usage with no install ID.`) offering `A) Sure, anonymous is fine` (`gbrain telemetry anonymous`) or `B) No thanks, fully off` (`gbrain telemetry off`). Never pick a tier for the user; `--yes`, `--json`, and unattended runs leave it off ([telemetry](docs/guides/telemetry.md)).
+
 ## Step 4: Import and Index
 
 Relay `setup_history` if `setup` prints it ([setup history import](docs/guides/conversation-archive.md#setup-history-import)). Import existing notes with `gbrain import ~/brain/ --no-embed` and test `gbrain search "<phrase>" --json` (run `gbrain embed --stale` only after enabling embeddings). Retrieve through gbrain ([brain-first](skills/conventions/brain-first.md#which-gbrain-call-for-which-lookup)):
@@ -124,7 +126,7 @@ instead of the CLI (one connection, no per-call startup).
 | Answer a question, search a topic | `gbrain query "<question>" [--types '["meeting"]'] [--since 30d]` | `query` |
 | Pages with these words | `gbrain search "<words>" [--match keyword] [--source S]` | `search` |
 | Read a known page | `gbrain get <slug>` | `get_page` |
-| Read only the part a search hit points at | `gbrain get <slug> --around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
+| Read only the part a search hit points at | `gbrain get '<slug>#line=42'` (or `#line=42-80`), `--around-chunk-id <chunk_id>` or `--lines '{"from":1,"count":200}'` | `get_page` |
 | What the brain knows about a person or company | `gbrain entity <slug>`, then `gbrain recall "<topic>" --json` | `entity`, `recall` |
 | Where notes disagree about an entity, or its dated history | `gbrain conflicts <slug>`, `gbrain entity-timeline <slug>` | `find_conflicts`, `entity_timeline` |
 | Links, dated events, every page of a type | `gbrain backlinks <slug>`, `gbrain timeline <slug>`, `gbrain list --type T` | `get_backlinks`, `get_timeline`, `list_pages` |
@@ -132,6 +134,7 @@ instead of the CLI (one connection, no per-call startup).
 | Why a page didn't rank | `gbrain query "<q>" --explain-target <slug>` | `query` |
 | Which installed skill fits a request | `gbrain skills resolve --text "<request>" --json` (after `gbrain skills index build`) | none (CLI only) |
 | Find something archived to B2, Supabase or S3 | `gbrain storage-find "<phrase>"` | `storage_find` |
+| List or cite an attached external reference library | `gbrain library list`, `gbrain library cite <cit:v1>` | `library_list`, `library_cite` |
 | Every name the brain knows a person by (local privacy check) | `gbrain known-names --json [--source S]` | `known_names` |
 
 Parse `--json` output instead of matching the text; notices go to stderr. Never
@@ -161,6 +164,8 @@ and read a degraded notice before concluding the brain has nothing.
 - **opencode:** `opencode mcp add gbrain --env GBRAIN_HOME=$HOME -- "$(command -v gbrain)" serve --surface starter --advertise verbs` — verify `opencode mcp list` and restart ([OPENCODE.md](docs/mcp/OPENCODE.md)).
 
 Read [skills/RESOLVER.md](skills/RESOLVER.md) before brain tasks. Shared brains follow the canonical catalog ([shared-brain-skills.md](docs/guides/shared-brain-skills.md), [harness-adapters.md](docs/guides/harness-adapters.md)); standalone workspaces can run `gbrain skillpack scaffold --harness openclaw --workspace <dir>` or `--all`.
+
+GBrain doesn't install [gskills](https://github.com/garrytan/gskills), a separate skill set. If the user wants it, follow its [quickstart](https://github.com/garrytan/gskills#quickstart).
 
 ## Step 6: Identity (optional)
 
@@ -232,4 +237,4 @@ Always-on hosts: pause, drain, upgrade, verify, resume ([gbrain-upgrade](skills/
 
 ## The onboard surface
 
-Run `gbrain onboard --check --json` after init/upgrades (`apply_policy`: `auto_apply`, `prompt_required`, `manual_only`). Unattended: `gbrain onboard --auto --max-usd 5`. MCP `run_onboard` needs `admin`; LLM handlers need `run_protected_onboard`. `gbrain takes extract --from-pages` needs `takes.bootstrap_enabled=true` and `--yes`. CI: `GBRAIN_NO_ONBOARD_NUDGE=1`.
+Run `gbrain onboard --check --json` after init/upgrades (`apply_policy`: `auto_apply`, `prompt_required`, `manual_only`). After the user agrees to that plan: `gbrain onboard --auto --yes`. MCP `run_onboard` needs `admin`; LLM handlers need `run_protected_onboard`. `gbrain takes extract --from-pages` needs `takes.bootstrap_enabled=true` and `--yes`. CI: `GBRAIN_NO_ONBOARD_NUDGE=1`.

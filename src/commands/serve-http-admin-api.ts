@@ -5,7 +5,7 @@
  * first (test/serve-http-admin-route-guard.test.ts).
  */
 import express, { type Express, type Request, type RequestHandler, type Response } from 'express';
-import { createHash, randomBytes } from 'crypto';
+import { createHash } from 'crypto';
 import type { BrainEngine } from '../core/engine.ts';
 import { safeHexEqual } from '../core/timing-safe.ts';
 import { normalizeTokenScopes } from '../core/legacy-token-scope.ts';
@@ -16,10 +16,17 @@ import { lifetimeUsage, readMcpLogRetentionDays } from '../core/mcp-request-log-
 import { readMcpUsageCoverage } from '../core/mcp-usage.ts';
 import { VERSION } from '../version.ts';
 import { mountAdminApiKeys } from './serve-http-api-keys.ts';
+import { endAdminSession, startAdminSession, type AdminSessions } from './serve-http-admin-sessions.ts';
 import { mountAdminClients } from './serve-http-clients.ts';
 import { mountAdminRegistration } from './serve-http-registration.ts';
 import { parseAdminGrantRequest, grantHttpStatus, GRANT_TOKEN_IMPLICATIONS, mountAdminGrantDiscovery, mountAdminGrantEdits } from './serve-http-grants.ts';
 import { mountAdminAccess, mountAdminMemoryProposals, mountAdminPolicy } from './serve-http-access.ts';
+import { mountAdminConnections } from './serve-http-connections.ts';
+import { mountAdminContinuity } from './serve-http-continuity.ts';
+import { mountAdminUsage } from './serve-http-usage.ts';
+import { PROBLEM_CONTENT_TYPE, buildProblemDetails } from '../core/creds/problem-details.ts';
+export { buildRelayAdminContext, closeRelayResources, guardOAuthVerifierFromAdminToken, mountRelayAdmin } from './serve-http-relay-admin.ts';
+export type { RelayStore } from '../mcp/relay-store.ts';
 import { probeHealth } from './serve-http-metrics.ts';
 import type { ServeHttpContext } from './serve-http.ts';
 
@@ -167,16 +174,31 @@ export async function queryAgentClientSpend(engine: BrainEngine): Promise<AgentC
 }
 
 /** Admin auth middleware over the server's cookie-session map (sessionId -> expiresAt). */
-export function createRequireAdmin(adminSessions: Map<string, number>): RequestHandler {
+export function createRequireAdmin(adminSessions: AdminSessions): RequestHandler {
   return function requireAdmin(req: express.Request, res: express.Response, next: express.NextFunction) {
       const sessionId = (req.cookies as Record<string, string>)?.gbrain_admin;
+      const isV1 = req.path.startsWith('/admin/api/v1/');
       if (!sessionId || !adminSessions.has(sessionId)) {
+        if (isV1) {
+          const problem = buildProblemDetails({ code: 'ADMIN_AUTH_REQUIRED', detail: 'Owner admin session cookie is required.' });
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Correlation-Id', problem.correlation_id);
+          res.status(401).type(PROBLEM_CONTENT_TYPE).send(JSON.stringify(problem));
+          return;
+        }
         res.status(401).json({ error: 'Admin authentication required' });
         return;
       }
       const expiresAt = adminSessions.get(sessionId)!;
       if (Date.now() > expiresAt) {
         adminSessions.delete(sessionId);
+        if (isV1) {
+          const problem = buildProblemDetails({ code: 'SESSION_EXPIRED', detail: 'Owner admin session has expired.' });
+          res.setHeader('Cache-Control', 'no-store');
+          res.setHeader('X-Correlation-Id', problem.correlation_id);
+          res.status(401).type(PROBLEM_CONTENT_TYPE).send(JSON.stringify(problem));
+          return;
+        }
         res.status(401).json({ error: 'Session expired' });
         return;
       }
@@ -186,7 +208,7 @@ export function createRequireAdmin(adminSessions: Map<string, number>): RequestH
 
 /** POST /admin/login: bootstrap-credential login that opens a cookie session. */
 export function mountAdminLogin(app: Express, ctx: ServeHttpContext): void {
-  const { adminLimits, bootstrapHash, adminSessions, adminCookie } = ctx;
+  const { adminLimits, bootstrapHash } = ctx;
   // ---------------------------------------------------------------------------
   // Admin authentication (cookie-based)
   // ---------------------------------------------------------------------------
@@ -208,11 +230,7 @@ export function mountAdminLogin(app: Express, ctx: ServeHttpContext): void {
     }
 
     res.locals.ownerAuthenticated = true;
-    const sessionId = randomBytes(32).toString('hex');
-    const expiresAt = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
-    adminSessions.set(sessionId, expiresAt);
-
-    res.cookie('gbrain_admin', sessionId, adminCookie(req, 24 * 60 * 60 * 1000));
+    startAdminSession(ctx, req, res, true);
     res.json({ status: 'authenticated' });
   });
 }
@@ -242,7 +260,12 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
   // Admin API endpoints
   // ---------------------------------------------------------------------------
 
-  // Sign-out-everywhere: nuke ALL active admin sessions in-memory. Every
+  app.post('/admin/api/sign-out', requireAdmin, (req: Request, res: Response) => {
+    endAdminSession(ctx, req, res);
+    res.json({ signed_out: true });
+  });
+
+  // Sign-out-everywhere: end ALL active admin sessions, saved ones too. Every
   // browser/tab fails its next request, gets 401, redirects to login.
   // The bootstrap token itself is unaffected (still valid for new
   // magic-link mints) — this only revokes existing cookie sessions.
@@ -320,19 +343,36 @@ function mountAdminOverviewApi(app: Express, ctx: ServeHttpContext): void {
   });
 
   app.get('/admin/api/stats', requireAdmin, async (_req: Request, res: Response) => {
+    const cancel = new AbortController();
+    const onClose = () => { if (!res.writableEnded) cancel.abort(); };
+    res.once('close', onClose);
     try {
-      const [clients] = await sql`SELECT count(*)::int as count FROM oauth_clients`;
-      const [tokens] = await sql`SELECT count(*)::int as count FROM oauth_tokens WHERE token_type = 'access' AND expires_at > ${Math.floor(Date.now() / 1000)}`;
-      const [requests] = await sql`SELECT count(*)::int as count FROM mcp_request_log WHERE created_at > now() - interval '24 hours'`;
-      const [apiKeys] = await sql`SELECT count(*)::int as count FROM access_tokens WHERE revoked_at IS NULL`;
-      res.json({
-        connected_agents: (clients as any).count,
-        active_tokens: (tokens as any).count,
-        active_api_keys: (apiKeys as any).count,
-        requests_today: (requests as any).count,
-      });
-    } catch {
-      res.status(503).json({ error: 'service_unavailable' });
+      const [row] = await engine.executeRaw<{
+        connected_agents: number;
+        active_tokens: number;
+        active_api_keys: number;
+        requests_today: number;
+      }>(
+        `SELECT
+           (SELECT count(*)::int FROM oauth_clients) AS connected_agents,
+           (SELECT count(*)::int FROM oauth_tokens WHERE token_type = 'access' AND expires_at > $1) AS active_tokens,
+           (SELECT count(*)::int FROM access_tokens WHERE revoked_at IS NULL) AS active_api_keys,
+           (SELECT count(*)::int FROM mcp_request_log WHERE created_at > now() - interval '24 hours') AS requests_today`,
+        [Math.floor(Date.now() / 1000)],
+        { signal: cancel.signal },
+      );
+      if (!res.writableEnded) {
+        res.json({
+          connected_agents: row?.connected_agents ?? 0,
+          active_tokens: row?.active_tokens ?? 0,
+          active_api_keys: row?.active_api_keys ?? 0,
+          requests_today: row?.requests_today ?? 0,
+        });
+      }
+    } catch { // capability-refusal-ok: HTTP 503 handler cannot rethrow an unhandled rejection into Express
+      if (!res.writableEnded) res.status(503).json({ error: 'service_unavailable' });
+    } finally {
+      res.off('close', onClose);
     }
   });
 
@@ -422,7 +462,7 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
         `SELECT t.id::text AS id, p.slug AS page_slug, t.row_num, t.claim, t.weight, t.resolved_quality, t.since_date
            FROM takes t JOIN pages p ON p.id = t.page_id
            WHERE ${resolvedOwner.holders.length > 1 ? 't.holder = ANY($1::text[])' : 't.holder = $1'} AND t.active = true AND t.resolved_at IS NOT NULL
-           ORDER BY t.weight DESC, t.since_date DESC
+           ORDER BY t.weight DESC, t.since_date DESC, t.id
            LIMIT 25`,
         [resolvedOwner.holders.length > 1 ? resolvedOwner.holders : holder],
       );
@@ -509,7 +549,7 @@ function mountAdminCalibrationApi(app: Express, ctx: ServeHttpContext): void {
                AND t.weight >= 0.7
                AND (t.since_date || CASE WHEN length(t.since_date) = 7 THEN '-01' ELSE '' END)::date
                    < (now() - INTERVAL '12 months')
-             ORDER BY t.since_date ASC
+             ORDER BY t.since_date ASC, t.id
              LIMIT 5`,
         );
         const now = new Date();
@@ -575,7 +615,7 @@ function mountAdminKeyApi(app: Express, ctx: ServeHttpContext): void {
                 operation, latency_ms, status, params, error_message, created_at
          FROM mcp_request_log
          WHERE 1=1 ${filterSql}
-         ORDER BY created_at DESC LIMIT ${limitParam} OFFSET ${offsetParam}`,
+         ORDER BY created_at DESC, id DESC LIMIT ${limitParam} OFFSET ${offsetParam}`,
         [...params, limit, offset],
       );
       const [countResult] = await engine.executeRaw<{ total: number }>(
@@ -618,6 +658,9 @@ function mountAdminClientApi(app: Express, ctx: ServeHttpContext): void {
   mountAdminAccess(app, requireAdmin, engine);
   mountAdminMemoryProposals(app, requireAdmin, engine);
   mountAdminPolicy(app, requireAdmin, engine);
+  mountAdminUsage(app, requireAdmin, ctx.bind, ctx.usageGbrainHome);
+  mountAdminConnections(app, ctx);
+  mountAdminContinuity(app, ctx);
 
   // Revoke OAuth client
   app.post('/admin/api/revoke-client', requireAdmin, express.json(), async (req: Request, res: Response) => {

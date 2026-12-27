@@ -8,6 +8,7 @@
 import type { OperationMeta } from '../core/ops/contract.ts';
 import { OPERATION_MANIFEST, cliOps } from './op-manifest.ts';
 import { CLI_ONLY } from './command-table.ts';
+import { dryRunRefusal } from './dry-run-policy.ts';
 import { findUnknownFlag } from './flag-equals.ts';
 import { isBooleanLiteral } from '../core/op-flag-tokens.ts';
 import { CLI_FLAG_REGISTRY } from '../core/cli-flag-registry.generated.ts';
@@ -67,14 +68,17 @@ export const cliAliases = buildCliAliases(OPERATION_MANIFEST, cliOps, CLI_ONLY);
 //    memory REGRESSION rather than a typo; brainbench maps a bad flag to exit 2
 //    (error) with its own usage. Its legal flags still land in the generated
 //    registry (the generator scans eval's modules), so freshness/drift hold.
+//  - custody: its own parser refuses an unknown option without repeating it,
+//    because the text may be a secret typed in the wrong place.
 function flagValidationExempt(command: string, subArgs: string[]): boolean {
-  return command === 'call' || command === 'config'
+  return command === 'call' || command === 'config' || command === 'custody'
     || (command === 'jobs' && subArgs[0] === 'submit')
     || (command === 'eval' && subArgs[0] === 'brainbench');
 }
 
 /** Returns the first unknown flag (e.g. '--dry-run') or null when clean. */
 export function validateCommandFlags(command: string, subArgs: string[]): string | null {
+  if (dryRunRefusal(command, subArgs)) return '--dry-run';
   if (flagValidationExempt(command, subArgs)) return null;
   if (command === 'retrieval-upgrade' || command === 'migrate' && subArgs[0] === 'embeddings') return migrationCliArgumentError(command, subArgs)?.flag ?? null;
   // Lane order MUST mirror dispatch order (CLI_ONLY first): commands that are
@@ -112,7 +116,7 @@ export function findUnknownOpFlag(op: OperationMeta, args: string[]): string | n
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--') break;
-    const m = /^--([a-z0-9][a-z0-9-]*)(?:=(.*))?$/i.exec(a);
+    const m = /^--([a-z0-9][a-z0-9-]*)(?:=(.*))?$/is.exec(a);
     if (!m) continue;
     // Casing typo = unknown flag (see findUnknownFlag).
     if (/[A-Z]/.test(m[1])) return `--${m[1]}`;
@@ -131,6 +135,10 @@ export function findUnknownOpFlag(op: OperationMeta, args: string[]): string | n
     }
     // Bare-only even where an op also declares `explain` (search/query): the `=` form is refused, never parsed as a value.
     if (rawKey === 'explain' || rawKey === 'help') { if (m[2] === undefined) continue; return `--${rawKey}`; }
+    if (op.name === 'edit_page' && (rawKey === 'edits-file' || rawKey === 'section-file')) {
+      if (m[2] === undefined) i++;
+      continue;
+    }
     if (rawKey === 'source' || rawKey === 'dry-run') {
       // Non-boolean-style CLI-locals consume the next token as their value
       // in parseOpArgs (source does; dry-run is boolean-read) — mirror the

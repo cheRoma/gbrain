@@ -121,7 +121,8 @@
                   "ineligible",
                   "symlink_outside_root",
                   "unreadable",
-                  "invalid_entry"
+                  "invalid_entry",
+                  "invalid_composes"
                 ]
               },
               "id": {
@@ -131,6 +132,9 @@
                 "type": "string"
               },
               "kept": {
+                "type": "string"
+              },
+              "detail": {
                 "type": "string"
               }
             }
@@ -157,6 +161,8 @@
             "qm",
             "pi",
             "cursor",
+            "gemini",
+            "muse",
             null
           ]
         },
@@ -197,6 +203,39 @@
         "declared_jobs": {
           "type": "integer",
           "minimum": 1
+        },
+        "composes": {
+          "const": 1
+        },
+        "lesson_policy": {
+          "const": 1
+        },
+        "applicability": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "file",
+            "schema_version",
+            "sha256",
+            "size"
+          ],
+          "description": "The sidecar holding when each skill does not apply. An index built before it existed has none and is rebuilt.",
+          "properties": {
+            "file": {
+              "const": "skills-applicability.json"
+            },
+            "schema_version": {
+              "const": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "size": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },
@@ -222,7 +261,8 @@
           "enum": [
             1,
             2,
-            3
+            3,
+            4
           ]
         },
         "variant": {

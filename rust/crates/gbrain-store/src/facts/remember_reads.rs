@@ -19,17 +19,17 @@ use super::generations::covers_fact;
 use super::purge::withdrawal_covers;
 use super::withdrawal_guard::preserve_withdrawal;
 use super::{
-    FactRecord, OwnerOnlyCache, PrivacyPolicy, bigint, embedding, fact_fingerprint, foreign_key,
-    hidden_by_private_provenance, hidden_by_private_provenance_with, like, opt_time, page_hidden,
-    read_fact, source_rows, timestamptz_text, write_fact,
+    FactRecord, OwnerOnlyCache, PrivacyPolicy, bigint, embedding, foreign_key,
+    hidden_by_private_provenance_with, like, opt_time, page_hidden, read_fact, source_rows,
+    timestamptz_text, write_fact,
 };
 use crate::Store;
 use crate::env::iso;
 use crate::error::Result;
 use crate::links::no_nul;
 use crate::pages::read_page;
-use crate::trust::fingerprint::fact_fingerprint_v1;
-use crate::trust::withdrawals::withdrawal_time;
+use crate::trust::fingerprint::WithdrawalMatcher;
+use crate::trust::withdrawals::{fact_withdrawal_keys, withdrawal_time};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -140,6 +140,8 @@ pub struct ReplacementTargetArgs {
     #[serde(default)]
     pub own_page: Option<String>,
     #[serde(default)]
+    pub own_page_policy: Option<PrivacyPolicy>,
+    #[serde(default)]
     pub lock: Option<bool>,
 }
 
@@ -149,6 +151,10 @@ pub struct ReplacementTargetArgs {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemberWithdrawalArgs {
+    /// The SQL owner policy is FALSE when the owner has no valid member identity: a row off the page then counts only
+    /// when neither its source page nor its entity page has a pages row (a soft-deleted page still has one).
+    #[serde(default)]
+    pub deny_other_pages: bool,
     pub source_id: String,
     pub visibility: String,
     pub fact: String,
@@ -309,7 +315,18 @@ impl Store {
             if let Some(f) =
                 read_fact(&*read, id)?.filter(|f| args.source_ids.contains(&f.source_id))
             {
-                out.push(f.to_json(false, false));
+                let mut row = f.to_json(None, false);
+                if let Value::Object(map) = &mut row {
+                    // This member reads SELECT *, not the public rowToFact projection.
+                    map.insert("row_num".into(), json!(f.row_num));
+                    map.insert("source_markdown_slug".into(), json!(f.source_markdown_slug));
+                    map.insert("event_type".into(), json!(f.event_type));
+                    map.insert("dimension".into(), json!(f.dimension));
+                    map.insert("value".into(), json!(f.value));
+                    map.insert("value_hash".into(), json!(f.value_hash));
+                    map.insert("dim_status".into(), json!(f.dim_status));
+                }
+                out.push(row);
             }
         }
         Ok(out)
@@ -481,15 +498,125 @@ impl Store {
         let Some(f) = read_fact(&*read, id)?.filter(|f| f.source_id == args.source_id) else {
             return Ok(None);
         };
+        if super::hidden_by_deleted_page(&*read, &f)?
+            || super::hidden_by_quarantine(&*read, &f)?
+            || super::hidden_by_rederive(&*read, &f)?
+        {
+            return Ok(None);
+        }
         if let Some(policy) = &args.exclude_private {
-            let own = args.own_page.is_some() && f.source_markdown_slug == args.own_page;
-            if !own && hidden_by_private_provenance(&*read, &f, policy)? {
+            let mut owner_only = OwnerOnlyCache::default();
+            let floor_entity_policy = PrivacyPolicy {
+                entity_privacy: true,
+                provenance_only: false,
+                ..policy.clone()
+            };
+            let own_ok = match &args.own_page {
+                Some(slug) if f.source_markdown_slug.as_deref() == Some(slug.as_str()) => {
+                    if let Some(member_id) = slug.strip_prefix(super::MEMBER_PAGE_PREFIX) {
+                        if member_id.is_empty() {
+                            false
+                        } else {
+                            let reader = format!("member:{member_id}");
+                            let default_own = PrivacyPolicy {
+                                honor_aliases: policy.honor_aliases,
+                                entity_privacy: true,
+                                identity: vec![reader.clone()],
+                                owner_only: policy.owner_only,
+                                ..PrivacyPolicy::default()
+                            };
+                            let own_policy = args.own_page_policy.as_ref().unwrap_or(&default_own);
+                            match read_page(&*read, &f.source_id, slug)?
+                                .filter(|p| p.deleted_at_us.is_none())
+                            {
+                                Some(own_p)
+                                    if super::access_readers(&own_p.frontmatter)
+                                        .is_some_and(|r| r.contains(&reader)) =>
+                                {
+                                    !page_hidden(&*read, &own_p, own_policy)?
+                                        && super::privacy::fact_origin_allowed_on_target_opt(
+                                            &*read,
+                                            &f,
+                                            Some(&own_p),
+                                            None,
+                                            own_policy.owner_only,
+                                            false,
+                                            &mut owner_only,
+                                        )?
+                                        && !super::privacy::hidden_by_entity_policy_with(
+                                            &*read,
+                                            &f,
+                                            own_policy,
+                                            &mut owner_only,
+                                        )?
+                                }
+                                _ => false,
+                            }
+                        }
+                    } else if slug == "memory/scope" || args.own_page_policy.is_some() {
+                        false
+                    } else {
+                        match read_page(&*read, &f.source_id, slug)?
+                            .filter(|p| p.deleted_at_us.is_none())
+                        {
+                            Some(own_p) => {
+                                let page_oo_hidden = owner_only.sources(&*read)?.page_hidden(
+                                    &*read,
+                                    &own_p,
+                                    policy.owner_only,
+                                )?;
+                                super::access_readers(&own_p.frontmatter).is_none()
+                                    && !own_p.frontmatter.contains_key("readable_by")
+                                    && super::privacy::stamped_rules(&*read, &own_p)?.is_empty()
+                                    && !crate::access_rules::pending_covers(
+                                        &*read,
+                                        &own_p.source_id,
+                                        &own_p.slug,
+                                    )?
+                                    && !page_oo_hidden
+                                    && super::privacy::fact_origin_allowed_on_target_opt(
+                                        &*read,
+                                        &f,
+                                        Some(&own_p),
+                                        None,
+                                        policy.owner_only,
+                                        false,
+                                        &mut owner_only,
+                                    )?
+                                    && !super::privacy::hidden_by_entity_policy_with(
+                                        &*read,
+                                        &f,
+                                        &floor_entity_policy,
+                                        &mut owner_only,
+                                    )?
+                            }
+                            None => false,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            let floor_ok = !super::privacy::hidden_by_private_provenance_with(
+                &*read,
+                &f,
+                policy,
+                &mut owner_only,
+            )? && !super::privacy::hidden_by_entity_policy_with(
+                &*read,
+                &f,
+                args.own_page_policy
+                    .as_ref()
+                    .unwrap_or(&floor_entity_policy),
+                &mut owner_only,
+            )?;
+            if !own_ok && !floor_ok {
                 return Ok(None);
             }
         }
-        let hashes = [fact_fingerprint(&f.fact), fact_fingerprint_v1(&f.fact)];
+        let matcher = WithdrawalMatcher::load(&*read)?;
+        let hashes = matcher.hashes(&f.fact);
         let mut withdrawn = false;
-        for key in self.list_fact_withdrawal_keys(&f.source_id, i64::MAX)? {
+        for key in fact_withdrawal_keys(&*read, &f.source_id)? {
             if key.visibility == f.visibility
                 && hashes.contains(&key.fact_hash)
                 && covers_fact(&*read, &f, &key.subject)?
@@ -498,7 +625,7 @@ impl Store {
                 break;
             }
         }
-        let mut row = f.to_json(false, false);
+        let mut row = f.to_json(None, false);
         if let Value::Object(map) = &mut row {
             // The SQL read `f.*`, so the row carries the columns `rowToFact` leaves out.
             map.insert("row_num".into(), json!(f.row_num));
@@ -533,10 +660,8 @@ impl Store {
             ],
         )?;
         let read = self.read()?;
-        let hashes = [
-            fact_fingerprint(&args.fact),
-            fact_fingerprint_v1(&args.fact),
-        ];
+        let matcher = WithdrawalMatcher::load(&*read)?;
+        let hashes = matcher.hashes(&args.fact);
         let mut subjects = vec![args.page.clone()];
         for s in std::iter::once("*").chain(args.entity_slug.as_deref()) {
             if !subjects.iter().any(|t| t == s) {
@@ -544,24 +669,64 @@ impl Store {
             }
         }
         // The rows the withdrawal may have withdrawn: expired, this visibility, the claim's text.
-        let readable = |f: &FactRecord| -> Result<bool> {
+        let mut owner_only = OwnerOnlyCache::default();
+        let mut readable = |f: &FactRecord| -> Result<bool> {
+            let oo_form = if args.owner {
+                crate::owner_only::OwnerOnlyForm::Off
+            } else {
+                args.policy.owner_only
+            };
             if f.source_markdown_slug.as_deref() == Some(args.page.as_str()) {
-                return Ok(true);
-            }
-            if !args.owner && f.visibility != "world" {
-                return Ok(false);
-            }
-            for slug in [f.source_markdown_slug.as_deref(), f.entity_slug.as_deref()]
-                .into_iter()
-                .flatten()
-            {
-                if let Some(page) = read_page(&*read, &f.source_id, slug)?
-                    && page_hidden(&*read, &page, &args.policy)?
+                if args.deny_other_pages {
+                    return Ok(false);
+                }
+                if !args.owner
+                    && owner_only.sources(&*read)?.fact_hidden(
+                        &*read,
+                        oo_form,
+                        f.id,
+                        &f.source_id,
+                    )?
                 {
                     return Ok(false);
                 }
+                let own_ok = match read_page(&*read, &f.source_id, &args.page)?
+                    .filter(|p| p.deleted_at_us.is_none())
+                {
+                    Some(own_p) => {
+                        !page_hidden(&*read, &own_p, &args.policy)?
+                            && super::privacy::fact_origin_allowed_on_target_opt(
+                                &*read,
+                                f,
+                                Some(&own_p),
+                                None,
+                                oo_form,
+                                false,
+                                &mut owner_only,
+                            )?
+                            && !super::privacy::hidden_by_entity_policy_with(
+                                &*read,
+                                f,
+                                &args.policy,
+                                &mut owner_only,
+                            )?
+                    }
+                    None => false,
+                };
+                return Ok(own_ok);
             }
-            Ok(true)
+            if !args.deny_other_pages && !args.owner && f.visibility != "world" {
+                return Ok(false);
+            }
+            Ok(!super::privacy::hidden_for_member_withdrawal(
+                &*read,
+                f,
+                &args.page,
+                args.owner,
+                args.deny_other_pages,
+                &args.policy,
+                &mut owner_only,
+            )?)
         };
         let mut candidates: Vec<(String, i64)> = Vec::new();
         let mut backing: Option<Vec<FactRecord>> = None;
@@ -582,7 +747,7 @@ impl Store {
                                 .filter(|f| {
                                     f.visibility == args.visibility
                                         && f.expired_at_us.is_some()
-                                        && fact_fingerprint(&f.fact) == hashes[0]
+                                        && matcher.same_claim(&args.fact, &f.fact)
                                 })
                                 .collect(),
                         );
@@ -628,10 +793,8 @@ impl Store {
             ],
         )?;
         let read = self.read()?;
-        let claim = [
-            fact_fingerprint(&args.fact),
-            fact_fingerprint_v1(&args.fact),
-        ];
+        let matcher = WithdrawalMatcher::load(&*read)?;
+        let claim = matcher.hashes(&args.fact);
         let mut subjects = vec!["*"];
         for s in [args.entity_slug.as_deref(), args.own_page.as_deref()]
             .into_iter()
@@ -645,13 +808,13 @@ impl Store {
             withdrawal_time(&*read, &args.source_id, &args.visibility, subject, hash)
         };
         // The rows a withdrawal may have withdrawn (expired, this visibility), each with its two fingerprints.
-        let rows: Vec<(FactRecord, [String; 2])> = match &args.exclude_private {
+        let rows: Vec<(FactRecord, Vec<String>)> = match &args.exclude_private {
             None => Vec::new(),
             Some(_) => source_rows(&*read, &args.source_id)?
                 .into_iter()
                 .filter(|f| f.visibility == args.visibility && f.expired_at_us.is_some())
                 .map(|f| {
-                    let hashes = [fact_fingerprint(&f.fact), fact_fingerprint_v1(&f.fact)];
+                    let hashes = matcher.hashes(&f.fact);
                     (f, hashes)
                 })
                 .collect(),
@@ -688,7 +851,7 @@ impl Store {
         }
         let mut groups: Vec<(&str, i64, Vec<&String>)> = Vec::new();
         for subject in &subjects {
-            for hash in claim.iter().take(if claim[0] == claim[1] { 1 } else { 2 }) {
+            for hash in &claim {
                 let Some(when) = at(subject, hash)? else {
                     continue;
                 };

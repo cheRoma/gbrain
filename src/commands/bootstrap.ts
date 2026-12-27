@@ -32,13 +32,15 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { VERSION } from '../version.ts';
-import { loadConfig, loadConfigFileOnly, saveConfig, toEngineConfig, type GBrainConfig } from '../core/config.ts';
+import { configPath, loadConfig, loadConfigFileOnly, saveConfig, toEngineConfig, type GBrainConfig } from '../core/config.ts';
 import { createEngine } from '../core/engine-factory.ts';
+import { adoptBrainFtsLanguage } from '../core/fts-language-stamp.ts';
 import { resolveGbrainHome } from '../core/gbrain-home.ts';
 import { resolveGbrainBin } from '../core/gbrain-bin.ts';
 import { detectExecutionEnvironment } from '../core/execution-env.ts';
 import { realpathOrResolve } from '../core/path-confine.ts';
 import { loadQuestionBank } from '../core/bootstrap/assets.ts';
+import { isAutoStampedAudience, writeExplicitFileAudience } from '../core/facts/writeback-audience.ts';
 import {
   initState,
   setAnswer,
@@ -50,7 +52,7 @@ import {
   readInterviewState,
   routeProviderKeyToConfig,
 } from '../core/bootstrap/interview.ts';
-import { renderWorkspace, BootstrapRenderError } from '../core/bootstrap/render.ts';
+import { describeFilled, renderWorkspace, BootstrapRenderError } from '../core/bootstrap/render.ts';
 import { acquireBootstrapLock, BootstrapError } from '../core/bootstrap/lock.ts';
 import { createPrivateRepo, defaultRunner, type ExecRunner, type RepoReceipt } from '../core/bootstrap/repo.ts';
 import { attachWorkspace } from '../core/bootstrap/attach.ts';
@@ -104,8 +106,6 @@ import { promptLine } from '../core/cli-util.ts';
 import { isInteractive } from '../core/interaction.ts';
 import {
   appendInstallLog,
-  gitOriginUrl,
-  probeOriginVisibility,
   statusReport,
   type StatusReport,
 } from '../core/bootstrap/status.ts';
@@ -144,7 +144,7 @@ Subcommands (run \`gbrain bootstrap status\` first — it is the resume entrypoi
                                   --no-seat clears it; --seat off records none).
   repo                            Create the dedicated PRIVATE GitHub repo (or adopt
                                   an EMPTY private repo you created under your own
-                                  account), verify the privacy bit via the API, push.
+                                  account) and push. Warns once if it is public.
   verify [--json]                 The whole install contract (round-trip, graph floor,
                                   magic moment, scans, hooks smoke). Exit 0 or not done.
   attach [--harness H]            Machine two: adopt a cloned agent workspace.
@@ -159,8 +159,8 @@ Subcommands (run \`gbrain bootstrap status\` first — it is the resume entrypoi
                                   dir), codex config block, opencode config entry. No
                                   agent.json needed. Idempotent; --remove tears it down (--dry-run previews).
                                   --source ID: the source the hooks + token bind to
-                                  (default: sources.default, else the sole populated
-                                  non-default source, else default).
+                                  (default: the source an earlier run named, else
+                                  sources.default, else the sole populated non-default source, else default).
                                   --refresh-skills: re-join shared skills under the
                                   recorded credential so the router adopts the current
                                   enrollment epoch (no token rotation).
@@ -204,7 +204,7 @@ const SUBCOMMAND_HELP: Record<string, string> = {
   repo:
     'gbrain bootstrap repo [--scan-timeout <seconds>]\n' +
     '  Create the dedicated PRIVATE GitHub repo (or adopt an EMPTY private repo you created\n' +
-    '  under your own account), verify the privacy bit via the API, push. The push scans the\n' +
+    '  under your own account) and push. Warns once if it is public. The push scans the\n' +
     '  whole history for secrets first; --scan-timeout gives a long history more time (default 300).',
   hooks:
     'gbrain bootstrap hooks [--harness claude-code|codex|opencode] [--repair] [--no-hooks] [--gbrain-bin <path>]\n' +
@@ -599,31 +599,24 @@ function consentAnswer(ws: string, key: string): string | undefined {
   return bank.questions[key]?.default;
 }
 
-/**
- * WP8: map the interview's SURFACE_MULTIUSER consent answer onto the
- * machine-local `brain.audience` declaration (file mirror — engine-free by
- * bootstrap's contract; the audience classifier reads it as a declaration
- * fallback and the harness advisory gates on it). 'shared' → declare
- * shared; the 'single-principal' default declares nothing (personal is the
- * classifier's own default posture, and staying silent keeps a later
- * explicit `gbrain config set brain.audience` the stronger signal).
- * SET-IF-UNSET only; never throws (bootstrap must not die on a config
- * write). Exported for tests.
- */
+/** WP8 / #11372: map an explicit SURFACE_MULTIUSER interview answer onto file-plane brain.audience (set-if-unset). */
 export function applyDeclaredAudienceFromInterview(ws: string): void {
   try {
-    const answer = (consentAnswer(ws, 'SURFACE_MULTIUSER') ?? '').trim().toLowerCase();
-    if (answer !== 'shared') return;
-    const cfg = (loadConfigFileOnly() ?? { engine: 'pglite' }) as GBrainConfig;
-    if (cfg.brain?.audience) return; // explicit declaration wins — never overwrite
-    cfg.brain = { ...(cfg.brain ?? {}), audience: 'shared' };
+    const read = readInterviewState(ws);
+    const recorded = read.ok ? read.state.answers['SURFACE_MULTIUSER'] : undefined;
+    const answer = recorded && recorded.skipped !== true && typeof recorded.value === 'string' ? recorded.value.trim().toLowerCase() : '';
+    const audience = answer === 'shared' ? 'shared' : answer === 'single-principal' ? 'personal' : null;
+    if (!audience) return;
+    const loaded = loadConfigFileOnly();
+    if (!loaded && existsSync(configPath())) return;
+    const cfg = (loaded ?? { engine: 'pglite' }) as GBrainConfig;
+    if (cfg.brain?.audience && !(audience === 'shared' && isAutoStampedAudience(cfg))) return;
+    writeExplicitFileAudience(cfg, audience);
     saveConfig(cfg);
-    console.log(
-      'brain.audience=shared declared (from the interview) — ambient-writeback consent nudges will not fire on this brain.',
-    );
-  } catch {
-    /* declaration is advisory — never blocks the wire phase */
-  }
+    console.log(audience === 'shared'
+      ? 'brain.audience=shared declared (from the interview) — ambient-writeback consent nudges will not fire on this brain.'
+      : 'brain.audience=personal declared (from the interview) — solo default-on conversation archiving will not flip off from client count heuristics.');
+  } catch { /* declaration is advisory — never blocks the wire phase */ }
 }
 
 /** Post-render machine receipt [CX2-1/CX2-12]; preserves an existing same-
@@ -698,18 +691,9 @@ function appendReceiptRegistration(
 
 async function runStatus(ws: string, rest: string[], home: string): Promise<number> {
   const report: StatusReport = await statusReport(ws, { gbrainHomeDir: home });
-  // Template-door privacy gate: PUBLIC origin on a template clone is a hard
-  // stop (exit non-zero) — identity files must never land in a public repo.
   const gate = report.privacy_gate;
   if (rest.includes('--json')) {
     console.log(JSON.stringify(report, null, 2));
-    if (gate?.verdict === 'public') {
-      console.error(
-        `STOP: this template clone's origin (${gate.origin}) is PUBLIC. Make the repository private first ` +
-          `(gh repo edit --visibility private --accept-visibility-change-consequences, or the GitHub settings page), then re-run \`gbrain bootstrap status\`.`,
-      );
-      return 1;
-    }
     return 0;
   }
   console.log(`gbrain bootstrap status — ${ws}`);
@@ -730,19 +714,10 @@ async function runStatus(ws: string, rest: string[], home: string): Promise<numb
   }
   console.log('\nSupport (relay verbatim when something is broken):');
   console.log(JSON.stringify(report.support, null, 2));
-  if (gate?.verdict === 'public') {
-    console.error(
-      `\nSTOP: this template clone's origin (${gate.origin}) is PUBLIC. Identity files must never land in a ` +
-        `public repository. Make it private first (gh repo edit --visibility private ` +
-        `--accept-visibility-change-consequences, or the GitHub settings page), then re-run \`gbrain bootstrap status\`.`,
-    );
-    return 1;
-  }
-  if (gate?.verdict === 'unknown') {
-    console.error(
-      `\nWARNING: could not verify the origin's visibility (${gate.detail}). Treat the repository as public ` +
-        'until `gh` can verify it — nothing has been pushed; fix gh (install / `gh auth login` / network) and re-run.',
-    );
+  if (gate) {
+    console.error(gate.verdict === 'public'
+      ? `\nWARNING: this workspace's origin (${gate.origin}) is PUBLIC, so anyone can read what gets pushed there. Make it private if you don't want that (gh repo edit --visibility private --accept-visibility-change-consequences, or the GitHub settings page).`
+      : `\nWARNING: could not tell whether the origin is private (${gate.detail}).`);
   }
   return 0;
 }
@@ -895,33 +870,6 @@ async function runRender(ws: string, rest: string[], home: string): Promise<numb
   const minimal = rest.includes('--minimal');
   const only = flagValues(rest, '--only');
 
-  // Public-origin gate [FIX6]: identity files (SOUL.md/USER.md/…) must NEVER
-  // land in a public repo. `bootstrap status` enforces this for the template
-  // door, but a direct `bootstrap render` could bypass it — so enforce here,
-  // BEFORE anything is written. PUBLIC → hard refuse; unknown (no gh /
-  // offline / non-GitHub) → warn and proceed (render writes locally; nothing
-  // is pushed by render).
-  const origin = gitOriginUrl(ws);
-  if (origin) {
-    const vis = probeOriginVisibility(origin);
-    if (vis.verdict === 'public') {
-      console.error(
-        `render refused: this workspace's origin (${origin}) is PUBLIC. Identity files must never land in a ` +
-          `public repository. Make it private first (gh repo edit --visibility private ` +
-          `--accept-visibility-change-consequences, or the GitHub settings page), then re-run \`gbrain bootstrap render\`.`,
-      );
-      console.error(SUPPORT_HINT);
-      return 1;
-    }
-    if (vis.verdict === 'unknown') {
-      console.error(
-        `WARNING: could not verify the origin's visibility (${vis.detail}). Proceeding with render — ` +
-          'treat the repository as public until `gh` can verify it (install gh / `gh auth login` / network); ' +
-          'render writes locally and nothing is pushed.',
-      );
-    }
-  }
-
   // DISPATCHER-LEVEL render gate (the interview module doesn't gate — this
   // dispatcher does): a full non-minimal render requires complete + CONFIRMED
   // answers [A8]. --only re-renders (e.g. repo's GITHUB.md refresh) ride the
@@ -976,6 +924,7 @@ async function runRender(ws: string, rest: string[], home: string): Promise<numb
     abortIfInjected('render');
 
     console.log(`${res.note ? `${res.note}\n` : ''}rendered: ${res.written.join(', ') || '(nothing new)'}`);
+    for (const line of describeFilled(res.filled)) console.log(line);
     if (res.skipped.length > 0) console.log(`kept (already present — use --force to overwrite): ${res.skipped.join(', ')}`);
     if (res.backups.length > 0) console.log(`backups: ${res.backups.join(', ')}`);
     return 0;
@@ -994,8 +943,8 @@ async function runRepo(ws: string, rest: string[], home: string, runner: ExecRun
       result.disposition === 'created'
         ? `created private repo: ${result.url}`
         : result.disposition === 'adopted'
-          ? `adopted your existing empty private repo: ${result.url}`
-          : `verified existing private repo: ${result.url}`;
+          ? `adopted your existing empty repo: ${result.url}`
+          : `using your existing repo: ${result.url}`;
     console.log(line);
 
     // Derived-token refresh of GITHUB.md with the real URL (best-effort —
@@ -1694,6 +1643,7 @@ async function runVerify(ws: string, rest: string[], home: string): Promise<numb
   const engine = await createEngine(engineConfig);
   await engine.connect(engineConfig);
   try {
+    await adoptBrainFtsLanguage(engine);
     // #4328 — initialized manifest wins; uninit resolves via the standard source chain (never the unregistered 'workspace' literal, whose probe writes died on the sources FK).
     const sourceId = await resolveVerifySourceId(engine, ws);
     const result = await verifyWorkspace(engine, ws, { sourceId, gbrainHomeDir: home });
@@ -1722,7 +1672,7 @@ async function runAttach(ws: string, rest: string[], home: string): Promise<numb
     console.log('\nRemaining steps (attach validates + records; run these next):');
     const brainDir = join(ws, 'brain');
     const commands: Record<string, string> = {
-      register_source: `gbrain sources add ${res.manifest.source_id} --path ${brainDir}`,
+      register_source: res.movedFrom ? `gbrain sources set-path ${res.manifest.source_id} ${shellQuoteForDisplay(brainDir)}` : `gbrain sources add ${res.manifest.source_id} --path ${shellQuoteForDisplay(brainDir)}`,
       hooks_repair: `gbrain bootstrap hooks --harness ${harness} --repair`,
       mcp_add: `(covered by the hooks step — MCP registration rides it)`,
       verify: 'gbrain bootstrap verify',

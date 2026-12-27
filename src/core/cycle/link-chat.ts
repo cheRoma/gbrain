@@ -52,6 +52,7 @@ import { maintenancePreflight, publishMaintenancePage, type MaintenanceAuthority
 export interface LinkChatPhaseOpts {
   dryRun?: boolean;
   signal?: AbortSignal;
+  sourceId?: string;
 }
 
 export interface LinkChatPhaseResult {
@@ -272,10 +273,11 @@ export async function runPhaseLinkChat(
   }
 
   const startedAt = Date.now();
-  // A guest source is database-only and refuses owner writes; link_chat walks
-  // every source itself, so it drops guest sources here (fails closed: none
-  // when the guest lookup fails).
-  const sources = await withoutGuestSources(engine, 'link_chat', await listSources(engine), (s) => s.id);
+  // Honor the cycle's source before enumerating pages; guest sources refuse
+  // owner writes and are excluded even from an unscoped maintenance run.
+  const sources = await withoutGuestSources(engine, 'link_chat', await listSources(engine, {
+    allowedSourceIds: opts.sourceId === undefined ? undefined : [opts.sourceId],
+  }), (s) => s.id);
 
   let linked = 0;
   let hubsCreated = 0;

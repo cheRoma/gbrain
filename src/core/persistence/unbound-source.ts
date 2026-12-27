@@ -2,6 +2,7 @@ import type { BrainEngine } from '../engine.ts';
 import { opError, OperationError } from '../ops/contract.ts';
 import type { SqlEngine, WriteRequest } from './model.ts';
 import { managedPersistenceEnabled } from './ownership.ts';
+import { savesClaimFolders } from './claim-origins.ts';
 import { isConnectorSourceKind } from './connector-identity.ts';
 import { detachRestoredPage } from './detached-pages.ts';
 
@@ -143,7 +144,7 @@ export type UnboundWriteDecision = { kind: 'claim' } | { kind: 'database_only'; 
 export async function decideUnboundWrite(engine: BrainEngine,
   input: { sourceId: string; sourceKind: string | null; fileBacked: boolean; path: string | null }): Promise<UnboundWriteDecision> {
   if (isConnectorSourceKind(input.sourceKind)) return { kind: 'database_only', reason: 'connector_database' };
-  if (engine.kind === 'pglite' && !(await readDatabaseOnlyActivatedSources(engine)).includes(input.sourceId)) return { kind: 'claim' };
+  if (savesClaimFolders(engine) && !(await readDatabaseOnlyActivatedSources(engine)).includes(input.sourceId)) return { kind: 'claim' };
   if (input.fileBacked || await readUnboundWritePolicy(engine) !== 'database_only') {
     throw unboundSourceError(input.sourceId, input.path, input.fileBacked ? 'file_backed' : 'database_only_eligible', !await managedPersistenceEnabled(engine));
   }
@@ -190,9 +191,7 @@ export async function classifyUnboundPage(tx: SqlEngine, row: Pick<WriteRequest,
 }
 
 export async function isUnboundSourcePage(engine: SqlEngine, sourceId: string, slug: string): Promise<boolean> {
-  const [row] = await engine.executeRaw<{ database_only_reason: string | null }>(
-    'SELECT database_only_reason FROM pages WHERE source_id=$1 AND slug=$2', [sourceId, slug]);
-  return row?.database_only_reason === 'unbound_source';
+  return await (engine as unknown as Pick<BrainEngine, 'readPageDatabaseOnlyReason'>).readPageDatabaseOnlyReason(sourceId, slug) === 'unbound_source';
 }
 
 export function unboundWriteWarning(operation: string, sourceId: string, admittedUnbound: boolean): string {

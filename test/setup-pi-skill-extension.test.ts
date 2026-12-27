@@ -117,6 +117,17 @@ describe.skipIf(!NODE)('gbrain setup pi --skill-loading', () => {
     expect(blocks()).toEqual(['<skills>deadline-145</skills>', '<skills>deadline-' + (LARGE_CATALOG_DEADLINE_MS - 5) + '</skills>']);
   });
 
+  test('the worker opens the catalog and ranks whole requests while it warms, so a session\'s first run after that finds it ready', async () => {
+    const b = box();
+    expect((await setup(b, ['--skill-loading', 'resolve'])).exitCode).toBe(0);
+    const lib = 'export const GBRAIN_VERSION = "test";\nconst seen = [];\nexport function openCatalog(catalogs) { return { async resolve(input) { seen.push(catalogs[0] + ": " + input.message); return { output: { block: "<skills>" + seen.join(" | ") + "</skills>", suggestions: [{ name: "x", path: null, match_strength: "name" }], deduped: [], meta: {} } }; }, close() {} }; }\nexport async function resolveSkills() { throw new Error("unused"); }\nexport async function commitSessionAsync() {}\nexport async function buildSkillIndex() {}\n';
+    const sha = createHash('sha256').update(lib).digest('hex');
+    writeFileSync(join(gbrainHome(b), 'lib', sha + '.mjs'), lib, { mode: 0o644 });
+    writeFileSync(statePath(b), JSON.stringify({ ...readState(b), library_sha256: sha }));
+    const out = drive(b, [['run', { prompt: 'triage the email inbox' }]]);
+    expect(out.at(-1)?.result?.message?.content).toBe('<skills>pi-user: deploy the web service to production | pi-user: write a short report about the meeting notes | pi-user: triage the email inbox</skills>');
+  });
+
   test('resolve: catalog, library, state and extension, a self-test under Node and pi --help proving Pi loads it; a brainless home stays brainless', async () => {
     const b = box();
     const r = await setup(b, ['--skill-loading', 'resolve']);
@@ -270,5 +281,40 @@ describe.skipIf(!NODE)('doctor skill_resolver: the Pi extension', () => {
     expect(existsSync(join(gbrainHome(b), 'lib', other + '.mjs'))).toBe(true);
     expect(existsSync(join(gbrainHome(b), 'lib', readState(b).library_sha256 + '.mjs'))).toBe(true);
     expect(existsSync(join(gbrainHome(b), 'lib', 'b'.repeat(64) + '.mjs'))).toBe(false);
+  });
+
+  test('composed dependencies: hidden skills stay redacted (never named/advised) and supplied pinned skills satisfy required composes via preloaded', async () => {
+    const b = box();
+    mkdirSync(join(b.skills, 'secret-dep'), { recursive: true });
+    writeFileSync(join(b.skills, 'secret-dep', 'SKILL.md'), '---\nname: secret-dep\ndescription: Hidden internal helper\n---\nSecret.\n');
+    mkdirSync(join(b.skills, 'deploy-secret'), { recursive: true });
+    writeFileSync(join(b.skills, 'deploy-secret', 'SKILL.md'), '---\nname: deploy-secret\ndescription: Use when you launch secret workflow\ncomposes:\n  - skill: secret-dep\n    mode: required\n---\nRun.\n');
+    mkdirSync(join(b.skills, 'deploy-pinned'), { recursive: true });
+    writeFileSync(join(b.skills, 'deploy-pinned', 'SKILL.md'), '---\nname: deploy-pinned\ndescription: Use when you run pinned release pipeline\ncomposes:\n  - skill: calendar-sync\n    mode: required\n---\nRun.\n');
+    expect((await setup(b, ['--skill-loading', 'resolve'])).exitCode).toBe(0);
+    const pin = await runCli(['skills', 'pin', 'add', 'calendar-sync', '--catalog', 'pi-user', '--json'], { env: b.env });
+    expect(pin.exitCode).toBe(0);
+    const loaded = [
+      { name: 'deploy-secret', disableModelInvocation: false },
+      { name: 'secret-dep', disableModelInvocation: true },
+      { name: 'deploy-pinned', disableModelInvocation: false },
+      { name: 'calendar-sync', disableModelInvocation: false },
+    ];
+    const out = drive(b, [
+      ['start', {}],
+      ['run', { prompt: 'launch secret workflow', skills: loaded }],
+      ['run', { prompt: 'run pinned release pipeline', skills: loaded }],
+      ['flush', {}],
+    ]);
+    const hiddenContent = String(out[2]?.result?.message?.content ?? '');
+    expect(hiddenContent).toContain('deploy-secret');
+    expect(hiddenContent).toContain('this prerequisite is unavailable in the current host configuration');
+    expect(hiddenContent).not.toContain('secret-dep');
+    expect(hiddenContent).not.toContain('load it manually');
+    const pinnedContent = String(out[3]?.result?.message?.content ?? '');
+    expect(pinnedContent).toContain('deploy-pinned');
+    expect(pinnedContent).not.toContain('from exclude');
+    expect(pinnedContent).not.toContain('Do not run');
+    expect(pinnedContent).not.toContain('calendar-sync');
   });
 });

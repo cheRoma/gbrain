@@ -41,6 +41,7 @@ import { heldLockFor, peekLock, type LockPeekResult } from './pglite-lock.ts';
 import { listRecipes, RECIPES } from './ai/recipes/index.ts';
 import type { Recipe } from './ai/types.ts';
 import { mergedProviderEnv } from './ai/provider-env.ts';
+import { savedKeyNote, savedKeysRevision } from './ai/saved-provider-keys.ts';
 import { resolveSchemaEmbeddingDim } from './embedding-dim-check.ts';
 import { DEFAULT_EMBEDDING_DIMENSIONS, NEW_INSTALL_DEFAULT_EMBEDDING_MODEL } from './ai/defaults.ts';
 import { getCliOptions, parseGlobalFlags } from './cli-options.ts';
@@ -48,6 +49,8 @@ import { validateMountId } from './brain-registry.ts';
 import { agentProcessMarker } from './interaction.ts';
 import { resolveGbrainBin } from './gbrain-bin.ts';
 import { resolveWritebackConfigFromFile } from './facts/writeback-config.ts';
+import { requireLegacyPart5Sql } from './legacy-part5-surface.ts';
+import { isEngineCapabilityRefusal } from './engine-capability-refusal.ts';
 import { liveStatusMarkers, type HttpStatusMarker } from './serve-http-status-marker.ts';
 import { initialStatusState, statusFix, statusHeadline, type StatusReason } from '../mcp/status-mode.ts';
 
@@ -297,7 +300,7 @@ function embeddingsEntry(cfg: GBrainConfig): ReadinessEntry {
   const keys = recipe.auth_env?.required ?? [];
   return {
     ...base, state: 'degraded', reason: 'key_missing',
-    why: `Embeddings are configured for ${model} but ${keys.join(', ')} is not set, so new content gets no vectors and search falls back to keyword-only.`,
+    why: `Embeddings are configured for ${model} but ${keys.join(', ')} is not set, so new content gets no vectors and search falls back to keyword-only.${savedKeyNote(keys[0])}`,
     fix: {
       consent: ['credentials'], actor: 'user', requires_exclusive: false,
       why: `Provide ${keys.join(', ')}: ${keys.map(keyHow).join('; ')}. Queued chunks then embed on the next \`gbrain embed --stale\`.`,
@@ -524,7 +527,7 @@ function harnessConfigEntry(transport: Transport, lockOwner: LockOwner | null, s
 
 // ── config plane ───────────────────────────────────────────────────────────
 
-const configMemo = new WeakMap<GBrainConfig, Map<Transport, ConfigReadiness>>();
+const configMemo = new WeakMap<GBrainConfig, Map<string, ConfigReadiness>>();
 const lockMemo = new WeakMap<GBrainConfig, LockOwner | null>();
 
 /** Forget memoized config-plane results (status-mode re-probe, config reload). */
@@ -539,7 +542,8 @@ export function readinessHttpView(entries: readonly ReadinessEntry[]): Readiness
 }
 
 export function configReadiness(cfg: GBrainConfig, ctx: { transport: Transport; surface?: McpSurface }): ConfigReadiness {
-  const memo = ctx.surface ? undefined : configMemo.get(cfg)?.get(ctx.transport);
+  const memoKey = `${ctx.transport}:${savedKeysRevision()}`;
+  const memo = ctx.surface ? undefined : configMemo.get(cfg)?.get(memoKey);
   if (memo) return memo;
   if (!lockMemo.has(cfg)) lockMemo.set(cfg, lockOwnerFor(cfg));
   const lockOwner = lockMemo.get(cfg) ?? null;
@@ -551,9 +555,7 @@ export function configReadiness(cfg: GBrainConfig, ctx: { transport: Transport; 
     ? { entries: readinessHttpView(entries), lock_owner: null }
     : { entries: entries.map(e => (e.fix ? { ...e, fix: exclusiveFix(e.fix, lockOwner) } : e)), lock_owner: lockOwner };
   if (ctx.surface) return result;
-  const byTransport = configMemo.get(cfg) ?? new Map<Transport, ConfigReadiness>();
-  byTransport.set(ctx.transport, result);
-  configMemo.set(cfg, byTransport);
+  configMemo.set(cfg, new Map([...(configMemo.get(cfg) ?? [])].filter(([key]) => key.endsWith(memoKey.slice(ctx.transport.length)))).set(memoKey, result));
   return result;
 }
 
@@ -599,7 +601,8 @@ async function bounded(probe: Prober, engine: BrainEngine): Promise<ReadinessEnt
     const out = await Promise.race([probe.run(engine), timeout]);
     if (out === 'timeout') return [failedEntry(probe.capability, 'probe_timeout')];
     return Array.isArray(out) ? out : [out];
-  } catch {
+  } catch (error) {
+    if (isEngineCapabilityRefusal(error)) throw error;
     return [failedEntry(probe.capability, 'probe_failed')];
   } finally {
     clearTimeout(timer);
@@ -607,6 +610,7 @@ async function bounded(probe: Prober, engine: BrainEngine): Promise<ReadinessEnt
 }
 
 async function countWaitingJobs(engine: BrainEngine): Promise<number> {
+  requireLegacyPart5Sql(engine, 'countWaitingJobs');
   // PGLite facts-absorb jobs belong to the automatic facts drain (its own readiness entry), not a worker.
   const [row] = await engine.executeRaw<{ n: number }>(engine.kind === 'pglite'
     ? `SELECT count(*)::int AS n FROM minion_jobs WHERE status = 'waiting' AND name <> 'facts-absorb'`
@@ -726,6 +730,7 @@ const PROBERS: readonly Prober[] = [workerProbe, backupProbe, migrationsProbe, s
 
 async function runProbes(engine: BrainEngine): Promise<ReadinessEntry[]> {
   if (isEngineDegraded(engine)) return PROBERS.map(p => failedEntry(p.capability, 'engine_unreachable'));
+  requireLegacyPart5Sql(engine, 'countWaitingJobs');
   return (await Promise.all(PROBERS.map(p => bounded(p, engine)))).flat();
 }
 

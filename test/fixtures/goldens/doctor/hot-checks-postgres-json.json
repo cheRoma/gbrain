@@ -239,13 +239,21 @@
             "details": {
               "audience": "personal",
               "audience_reasons": [
-                "no shared declaration; 0 non-automation client(s) active in 30d, 0 people (0 member(s), 0 unbound client(s))"
+                "declared: brain.audience=personal"
               ],
               "backstop_visibility": "private",
               "capture_lanes": {
                 "compact": "extract",
                 "session_end": "extract",
                 "writeback": "retire"
+              },
+              "corpus_backlog": {
+                "held": 0,
+                "oldest_pending_days": null,
+                "past_retention": 0,
+                "pending": 0,
+                "retention_days": 30,
+                "source_missing": 0
               },
               "corpus_source_holds": {
                 "legacy_unstamped": 0,
@@ -368,7 +376,7 @@
             "elapsed_ms": "<volatile>",
             "message": "no extractions in last 7 days",
             "name": "extract_health",
-            "priority": "hygiene",
+            "priority": "p0",
             "status": "ok"
           },
           {
@@ -587,7 +595,7 @@
                 "explicit_retention_days": null,
                 "over_target": false,
                 "target_bytes": 8589934592,
-                "used_bytes": 202451
+                "used_bytes": "<volatile>"
               },
               "inspected": 2,
               "outstanding": [],
@@ -597,7 +605,7 @@
               "verify": "gbrain doctor --only persistence_capacity --json"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds 202451 reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
+            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds <reserved-bytes> reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
             "name": "persistence_capacity",
             "priority": "hygiene",
             "status": "ok"
@@ -1536,7 +1544,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 203/203 public tables",
+            "message": "RLS enabled on 217/217 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -1595,7 +1603,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1469 column(s) verified against live schema",
+            "message": "1617 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -1603,7 +1611,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 203 table(s) the applied migrations create exist.",
+            "message": "All 217 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -1619,7 +1627,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 17 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.9.0 (32 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -2412,6 +2420,37 @@
             "category": "ops",
             "details": {
               "canary_timeout_ms": "<volatile>",
+              "chunk_fts": {
+                "backfillCursor": 0,
+                "btreeGinInstalled": true,
+                "engineKind": "postgres",
+                "indexBuilding": false,
+                "indexExists": true,
+                "indexIsComposite": true,
+                "indexMode": "btree_gin",
+                "indexValid": true,
+                "projectionRowsCount": 23,
+                "rlsActive": false,
+                "rlsReadable": true,
+                "sampledDrift": {
+                  "drifted": 0,
+                  "missing": 0,
+                  "nullVector": 0,
+                  "total": 0
+                },
+                "selectable": true,
+                "sourceChunksCount": 23,
+                "state": "ready",
+                "storageBytes": {
+                  "heapBytes": 8192,
+                  "indexBytes": 40960,
+                  "toastBytes": 8192,
+                  "totalBytes": 57344
+                },
+                "tableExists": true,
+                "useChunkFts": "on",
+                "version": "1"
+              },
               "docs": "docs/guides/troubleshooting.md#keyword-search-times-out-on-a-large-postgres-brain",
               "negative_cache": {
                 "last_timeout_at": null,
@@ -2519,7 +2558,7 @@
               "repair": "atom-fence-rows"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No world atom carries a fence row its source page shows only to the owner.",
+            "message": "Nothing gbrain wrote for other readers carries a fence row they don't get.",
             "name": "atom_fence_rows",
             "priority": "p0",
             "status": "ok"
@@ -2934,7 +2973,7 @@
             },
             "elapsed_ms": "<volatile>",
             "fix_unavailable_reason": "unstructured",
-            "message": "18 frontmatter issue(s). notes: 17 (YAML_PARSE=8, EMPTY_FRONTMATTER=1, MISSING_CLOSE=2, NESTED_QUOTES=1, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
+            "message": "18 frontmatter issue(s). notes: 17 (YAML_PARSE=8, EMPTY_FRONTMATTER=1, MISSING_CLOSE=2, NESTED_QUOTES=1, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix shows the same fixes and writes them with --yes",
             "name": "frontmatter_integrity",
             "priority": "hygiene",
             "status": "warn"
@@ -3013,9 +3052,9 @@
                   "host"
                 ]
               },
-              "why": "Previews the minimal line fix per file (safe quoting first; interpretations only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
+              "why": "Previews the minimal line fix per file (a change to a line somebody wrote only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
             },
-            "message": "13 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 12 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, MISSING_CLOSE=2, NESTED_QUOTES=1, YAML_PARSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
+            "message": "13 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 12 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, MISSING_CLOSE=2, NESTED_QUOTES=1, YAML_PARSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous to approve changes to lines somebody wrote).",
             "name": "frontmatter_repairable",
             "priority": "hygiene",
             "status": "warn"
@@ -3156,6 +3195,18 @@
             "status": "ok"
           },
           {
+            "category": "ops",
+            "details": {
+              "declared": "personal",
+              "source": "db"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "brain.audience is declared as 'personal'.",
+            "name": "brain_audience",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "brain",
             "details": {
               "behind": [],
@@ -3199,6 +3250,13 @@
                   "reader": "grok-files"
                 },
                 {
+                  "harness": "gemini-cli",
+                  "newest_archived_day": null,
+                  "newest_session_day": null,
+                  "readable": false,
+                  "reader": "gemini-cli-files"
+                },
+                {
                   "harness": "openclaw",
                   "newest_archived_day": null,
                   "newest_session_day": null,
@@ -3212,7 +3270,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok (gbrain transcripts archive status names each reader).",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok, gemini-cli (gbrain transcripts archive status names each reader).",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
@@ -3553,7 +3611,7 @@
           {
             "category": "brain",
             "elapsed_ms": "<volatile>",
-            "message": "Every DB page is file-backed or under a declared/default db_only path (derive-phase defaults: life/events/ atoms/ concepts/ extracts/ dream-cycle-summaries/ reports/drift-).",
+            "message": "Every DB page is file-backed or under a declared/default db_only path (derive-phase defaults: life/events/ atoms/ concepts/ extracts/ dream-cycle-summaries/ reports/drift- synthesis/).",
             "name": "undeclared_db_only_pages",
             "priority": "hygiene",
             "status": "ok"
@@ -3971,8 +4029,7 @@
                       "true"
                     ],
                     "consent": [
-                      "paid",
-                      "egress"
+                      "paid"
                     ],
                     "requires_exclusive": false,
                     "user_message": "Automatic event extraction is on: each new or changed meeting, conversation or calendar page gets one paid chat call. Keep it on, or turn it off?",
@@ -4036,8 +4093,7 @@
                   "true"
                 ],
                 "consent": [
-                  "paid",
-                  "egress"
+                  "paid"
                 ],
                 "requires_exclusive": false,
                 "user_message": "Automatic event extraction is on: each new or changed meeting, conversation or calendar page gets one paid chat call. Keep it on, or turn it off?",
@@ -4068,8 +4124,7 @@
               ],
               "command": "gbrain config set auto_chronicle true --brain host",
               "consent": [
-                "paid",
-                "egress"
+                "paid"
               ],
               "next": "ask_user",
               "requires_exclusive": false,
@@ -4429,6 +4484,48 @@
             "status": "ok"
           },
           {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "confirmed": [],
+              "docs": "docs/guides/checkpoint-compaction.md"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No tracked compiled summaries.",
+            "name": "compiled_context_withdrawal_stale",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "docs": "docs/guides/checkpoint-compaction.md",
+              "issues": []
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No compiled summary hygiene issues.",
+            "name": "compiled_context_withdrawal_hygiene",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "dry_run_only": true,
+              "mutation_performed": false,
+              "restricted_origin_fanned": 0,
+              "suppressed_origin_active": 0,
+              "total_guarded": 0,
+              "withdrawn_still_active": 0
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No active legacy fact rows are hidden by read-time withdrawal, restricted-origin, or suppressed-origin guards (dry-run count only; no database changes).",
+            "name": "legacy_facts_read_guard",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "ops",
             "details": {
               "consumers": [],
@@ -4692,6 +4789,18 @@
           {
             "category": "brain",
             "details": {
+              "folders": [],
+              "refused": 0
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "gbrain sync is not refused by a claim on any folder.",
+            "name": "claimed_folder_sync",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
               "missing": 0,
               "path": "<home>/.gbrain/purge-events.jsonl",
               "recent": 0
@@ -4734,15 +4843,7 @@
               "docs": "docs/guides/repair.md#unindexed-files",
               "sources": [
                 {
-                  "source_id": "default",
-                  "state": "missing"
-                },
-                {
                   "source_id": "notes",
-                  "state": "missing"
-                },
-                {
-                  "source_id": "plain",
                   "state": "missing"
                 }
               ]
@@ -4754,12 +4855,12 @@
                 "gbrain",
                 "sources",
                 "retry-held",
-                "default",
+                "notes",
                 "--unindexed",
                 "--brain",
                 "host"
               ],
-              "command": "gbrain sources retry-held default --unindexed --brain host",
+              "command": "gbrain sources retry-held notes --unindexed --brain host",
               "consent": [],
               "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
               "next": "run",
@@ -4770,12 +4871,12 @@
                   "gbrain",
                   "sync",
                   "--source",
-                  "default",
+                  "notes",
                   "--no-pull",
                   "--brain",
                   "host"
                 ],
-                "command": "gbrain sync --source default --no-pull --brain host",
+                "command": "gbrain sync --source notes --no-pull --brain host",
                 "consent": [],
                 "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
                 "next": "run",
@@ -4791,7 +4892,7 @@
                     "host"
                   ]
                 },
-                "why": "The sync re-screens the scheduled files of default: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status default lists."
+                "why": "The sync re-screens the scheduled files of notes: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status notes lists."
               },
               "verify": {
                 "argv": [
@@ -4804,9 +4905,9 @@
                   "host"
                 ]
               },
-              "why": "Finds the committed files of default with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
+              "why": "Finds the committed files of notes with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
             },
-            "message": "Unindexed files are not known for default (not computed yet), notes (not computed yet), plain (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
+            "message": "Unindexed files are not known for notes (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
             "name": "unindexed_files",
             "priority": "hygiene",
             "readiness_state": "unknown",
@@ -5017,6 +5118,19 @@
             "elapsed_ms": "<volatile>",
             "message": "No storage shelf and no interim storage records on this brain.",
             "name": "storage_manifest",
+            "priority": "hygiene",
+            "readiness_state": "not_applicable",
+            "severity": "info",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "docs": "docs/guides/libraries.md#doctor"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No external reference libraries attached on this brain.",
+            "name": "libraries",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
             "severity": "info",
@@ -5315,6 +5429,11 @@
                 "total": 0
               },
               "uncommitted_repairs": 0,
+              "unfiled_facts": {
+                "complete": true,
+                "sources": [],
+                "total": 0
+              },
               "unrenderable_legacy_facts": {
                 "complete": true,
                 "pages": [],
@@ -5730,7 +5849,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+f1691ae3 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.9.0+1c128f37 is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -5738,7 +5857,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "5 distinct typed values (pack gbrain-base-v2 declares 28)",
+            "message": "5 distinct typed values (pack gbrain-base-v2 declares 32)",
             "name": "type_proliferation",
             "priority": "hygiene",
             "status": "ok"
@@ -5905,7 +6024,7 @@
             "tier": "symptom"
           },
           {
-            "fix": "18 frontmatter issue(s). notes: 17 (YAML_PARSE=8, EMPTY_FRONTMATTER=1, MISSING_CLOSE=2, NESTED_QUOTES=1, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
+            "fix": "18 frontmatter issue(s). notes: 17 (YAML_PARSE=8, EMPTY_FRONTMATTER=1, MISSING_CLOSE=2, NESTED_QUOTES=1, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix shows the same fixes and writes them with --yes",
             "name": "frontmatter_integrity",
             "priority": "hygiene",
             "status": "warn",
@@ -5937,9 +6056,9 @@
                   "host"
                 ]
               },
-              "why": "Previews the minimal line fix per file (safe quoting first; interpretations only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
+              "why": "Previews the minimal line fix per file (a change to a line somebody wrote only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
             },
-            "fix": "13 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 12 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, MISSING_CLOSE=2, NESTED_QUOTES=1, YAML_PARSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
+            "fix": "13 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 12 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, MISSING_CLOSE=2, NESTED_QUOTES=1, YAML_PARSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous to approve changes to lines somebody wrote).",
             "name": "frontmatter_repairable",
             "priority": "hygiene",
             "status": "warn",
@@ -6322,13 +6441,21 @@
             "details": {
               "audience": "personal",
               "audience_reasons": [
-                "no shared declaration; 0 non-automation client(s) active in 30d, 0 people (0 member(s), 0 unbound client(s))"
+                "declared: brain.audience=personal"
               ],
               "backstop_visibility": "private",
               "capture_lanes": {
                 "compact": "extract",
                 "session_end": "extract",
                 "writeback": "retire"
+              },
+              "corpus_backlog": {
+                "held": 0,
+                "oldest_pending_days": null,
+                "past_retention": 0,
+                "pending": 0,
+                "retention_days": 30,
+                "source_missing": 0
               },
               "corpus_source_holds": {
                 "legacy_unstamped": 0,
@@ -6451,7 +6578,7 @@
             "elapsed_ms": "<volatile>",
             "message": "no extractions in last 7 days",
             "name": "extract_health",
-            "priority": "hygiene",
+            "priority": "p0",
             "status": "ok"
           },
           {
@@ -6670,7 +6797,7 @@
                 "explicit_retention_days": null,
                 "over_target": false,
                 "target_bytes": 8589934592,
-                "used_bytes": 202451
+                "used_bytes": "<volatile>"
               },
               "inspected": 2,
               "outstanding": [],
@@ -6680,7 +6807,7 @@
               "verify": "gbrain doctor --only persistence_capacity --json"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds 202451 reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
+            "message": "No cumulative write cap is set (the default), so receipt storage never refuses or pauses a write; it holds <reserved-bytes> reserved bytes, and receipts not yet compacted are under the housekeeping target of 8589934592.",
             "name": "persistence_capacity",
             "priority": "hygiene",
             "status": "ok"
@@ -7619,7 +7746,7 @@
           {
             "category": "ops",
             "elapsed_ms": "<volatile>",
-            "message": "RLS enabled on 203/203 public tables",
+            "message": "RLS enabled on 217/217 public tables",
             "name": "rls",
             "priority": "p0",
             "status": "ok"
@@ -7678,7 +7805,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "1469 column(s) verified against live schema",
+            "message": "1617 column(s) verified against live schema",
             "name": "schema_columns",
             "priority": "hygiene",
             "status": "ok"
@@ -7686,7 +7813,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "All 203 table(s) the applied migrations create exist.",
+            "message": "All 217 table(s) the applied migrations create exist.",
             "name": "schema_missing_tables",
             "priority": "p0",
             "status": "ok"
@@ -7702,7 +7829,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack: gbrain-base-v2 v1.7.0 (28 types, 17 link verbs)",
+            "message": "Active pack: gbrain-base-v2 v1.9.0 (32 types, 19 link verbs)",
             "name": "schema_pack_active",
             "priority": "hygiene",
             "status": "ok"
@@ -8495,6 +8622,37 @@
             "category": "ops",
             "details": {
               "canary_timeout_ms": "<volatile>",
+              "chunk_fts": {
+                "backfillCursor": 0,
+                "btreeGinInstalled": true,
+                "engineKind": "postgres",
+                "indexBuilding": false,
+                "indexExists": true,
+                "indexIsComposite": true,
+                "indexMode": "btree_gin",
+                "indexValid": true,
+                "projectionRowsCount": 23,
+                "rlsActive": false,
+                "rlsReadable": true,
+                "sampledDrift": {
+                  "drifted": 0,
+                  "missing": 0,
+                  "nullVector": 0,
+                  "total": 0
+                },
+                "selectable": true,
+                "sourceChunksCount": 23,
+                "state": "ready",
+                "storageBytes": {
+                  "heapBytes": 8192,
+                  "indexBytes": 40960,
+                  "toastBytes": 8192,
+                  "totalBytes": 57344
+                },
+                "tableExists": true,
+                "useChunkFts": "on",
+                "version": "1"
+              },
               "docs": "docs/guides/troubleshooting.md#keyword-search-times-out-on-a-large-postgres-brain",
               "negative_cache": {
                 "last_timeout_at": null,
@@ -8602,7 +8760,7 @@
               "repair": "atom-fence-rows"
             },
             "elapsed_ms": "<volatile>",
-            "message": "No world atom carries a fence row its source page shows only to the owner.",
+            "message": "Nothing gbrain wrote for other readers carries a fence row they don't get.",
             "name": "atom_fence_rows",
             "priority": "p0",
             "status": "ok"
@@ -9017,7 +9175,7 @@
             },
             "elapsed_ms": "<volatile>",
             "fix_unavailable_reason": "unstructured",
-            "message": "20 frontmatter issue(s). notes: 19 (YAML_PARSE=9, EMPTY_FRONTMATTER=1, NESTED_QUOTES=2, MISSING_CLOSE=2, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
+            "message": "20 frontmatter issue(s). notes: 19 (YAML_PARSE=9, EMPTY_FRONTMATTER=1, NESTED_QUOTES=2, MISSING_CLOSE=2, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix shows the same fixes and writes them with --yes",
             "name": "frontmatter_integrity",
             "priority": "hygiene",
             "status": "warn"
@@ -9096,9 +9254,9 @@
                   "host"
                 ]
               },
-              "why": "Previews the minimal line fix per file (safe quoting first; interpretations only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
+              "why": "Previews the minimal line fix per file (a change to a line somebody wrote only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
             },
-            "message": "14 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 13 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, NESTED_QUOTES=2, YAML_PARSE=3, MISSING_CLOSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
+            "message": "14 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 13 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, NESTED_QUOTES=2, YAML_PARSE=3, MISSING_CLOSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous to approve changes to lines somebody wrote).",
             "name": "frontmatter_repairable",
             "priority": "hygiene",
             "status": "warn"
@@ -9239,6 +9397,18 @@
             "status": "ok"
           },
           {
+            "category": "ops",
+            "details": {
+              "declared": "personal",
+              "source": "db"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "brain.audience is declared as 'personal'.",
+            "name": "brain_audience",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "brain",
             "details": {
               "behind": [],
@@ -9282,6 +9452,13 @@
                   "reader": "grok-files"
                 },
                 {
+                  "harness": "gemini-cli",
+                  "newest_archived_day": null,
+                  "newest_session_day": null,
+                  "readable": false,
+                  "reader": "gemini-cli-files"
+                },
+                {
                   "harness": "openclaw",
                   "newest_archived_day": null,
                   "newest_session_day": null,
@@ -9295,7 +9472,7 @@
               "stale_days": 2
             },
             "elapsed_ms": "<volatile>",
-            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok (gbrain transcripts archive status names each reader).",
+            "message": "Conversation archive is on; no readable sessions for claude-code, codex, openclaw, hermes, grok, gemini-cli (gbrain transcripts archive status names each reader).",
             "name": "transcript_archive_freshness",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
@@ -9636,7 +9813,7 @@
           {
             "category": "brain",
             "elapsed_ms": "<volatile>",
-            "message": "Every DB page is file-backed or under a declared/default db_only path (derive-phase defaults: life/events/ atoms/ concepts/ extracts/ dream-cycle-summaries/ reports/drift-).",
+            "message": "Every DB page is file-backed or under a declared/default db_only path (derive-phase defaults: life/events/ atoms/ concepts/ extracts/ dream-cycle-summaries/ reports/drift- synthesis/).",
             "name": "undeclared_db_only_pages",
             "priority": "hygiene",
             "status": "ok"
@@ -10066,8 +10243,7 @@
                       "true"
                     ],
                     "consent": [
-                      "paid",
-                      "egress"
+                      "paid"
                     ],
                     "requires_exclusive": false,
                     "user_message": "Automatic event extraction is on: each new or changed meeting, conversation or calendar page gets one paid chat call. Keep it on, or turn it off?",
@@ -10131,8 +10307,7 @@
                   "true"
                 ],
                 "consent": [
-                  "paid",
-                  "egress"
+                  "paid"
                 ],
                 "requires_exclusive": false,
                 "user_message": "Automatic event extraction is on: each new or changed meeting, conversation or calendar page gets one paid chat call. Keep it on, or turn it off?",
@@ -10163,8 +10338,7 @@
               ],
               "command": "gbrain config set auto_chronicle true --brain host",
               "consent": [
-                "paid",
-                "egress"
+                "paid"
               ],
               "next": "ask_user",
               "requires_exclusive": false,
@@ -10524,6 +10698,48 @@
             "status": "ok"
           },
           {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "confirmed": [],
+              "docs": "docs/guides/checkpoint-compaction.md"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No tracked compiled summaries.",
+            "name": "compiled_context_withdrawal_stale",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "checked": 0,
+              "docs": "docs/guides/checkpoint-compaction.md",
+              "issues": []
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No compiled summary hygiene issues.",
+            "name": "compiled_context_withdrawal_hygiene",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "dry_run_only": true,
+              "mutation_performed": false,
+              "restricted_origin_fanned": 0,
+              "suppressed_origin_active": 0,
+              "total_guarded": 0,
+              "withdrawn_still_active": 0
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No active legacy fact rows are hidden by read-time withdrawal, restricted-origin, or suppressed-origin guards (dry-run count only; no database changes).",
+            "name": "legacy_facts_read_guard",
+            "priority": "hygiene",
+            "status": "ok"
+          },
+          {
             "category": "ops",
             "details": {
               "consumers": [],
@@ -10787,6 +11003,18 @@
           {
             "category": "brain",
             "details": {
+              "folders": [],
+              "refused": 0
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "gbrain sync is not refused by a claim on any folder.",
+            "name": "claimed_folder_sync",
+            "priority": "p0",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
               "missing": 0,
               "path": "<home>/.gbrain/purge-events.jsonl",
               "recent": 0
@@ -10829,15 +11057,7 @@
               "docs": "docs/guides/repair.md#unindexed-files",
               "sources": [
                 {
-                  "source_id": "default",
-                  "state": "missing"
-                },
-                {
                   "source_id": "notes",
-                  "state": "missing"
-                },
-                {
-                  "source_id": "plain",
                   "state": "missing"
                 }
               ]
@@ -10849,12 +11069,12 @@
                 "gbrain",
                 "sources",
                 "retry-held",
-                "default",
+                "notes",
                 "--unindexed",
                 "--brain",
                 "host"
               ],
-              "command": "gbrain sources retry-held default --unindexed --brain host",
+              "command": "gbrain sources retry-held notes --unindexed --brain host",
               "consent": [],
               "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
               "next": "run",
@@ -10865,12 +11085,12 @@
                   "gbrain",
                   "sync",
                   "--source",
-                  "default",
+                  "notes",
                   "--no-pull",
                   "--brain",
                   "host"
                 ],
-                "command": "gbrain sync --source default --no-pull --brain host",
+                "command": "gbrain sync --source notes --no-pull --brain host",
                 "consent": [],
                 "docs": "https://github.com/garrytan/gbrain/blob/master/docs/guides/repair.md#unindexed-files",
                 "next": "run",
@@ -10886,7 +11106,7 @@
                     "host"
                   ]
                 },
-                "why": "The sync re-screens the scheduled files of default: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status default lists."
+                "why": "The sync re-screens the scheduled files of notes: each one that passes imports, each one that refuses is recorded as a hold that gbrain sources status notes lists."
               },
               "verify": {
                 "argv": [
@@ -10899,9 +11119,9 @@
                   "host"
                 ]
               },
-              "why": "Finds the committed files of default with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
+              "why": "Finds the committed files of notes with no page and no hold (bounded; it continues an incomplete scan), schedules them for a re-screen and stores the result this check reads."
             },
-            "message": "Unindexed files are not known for default (not computed yet), notes (not computed yet), plain (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
+            "message": "Unindexed files are not known for notes (not computed yet). The maintenance phase unindexed_files computes them on each run and continues an incomplete scan; to compute them now, run gbrain sources retry-held <id> --unindexed.",
             "name": "unindexed_files",
             "priority": "hygiene",
             "readiness_state": "unknown",
@@ -11112,6 +11332,19 @@
             "elapsed_ms": "<volatile>",
             "message": "No storage shelf and no interim storage records on this brain.",
             "name": "storage_manifest",
+            "priority": "hygiene",
+            "readiness_state": "not_applicable",
+            "severity": "info",
+            "status": "ok"
+          },
+          {
+            "category": "brain",
+            "details": {
+              "docs": "docs/guides/libraries.md#doctor"
+            },
+            "elapsed_ms": "<volatile>",
+            "message": "No external reference libraries attached on this brain.",
+            "name": "libraries",
             "priority": "hygiene",
             "readiness_state": "not_applicable",
             "severity": "info",
@@ -11410,6 +11643,11 @@
                 "total": 0
               },
               "uncommitted_repairs": 0,
+              "unfiled_facts": {
+                "complete": true,
+                "sources": [],
+                "total": 0
+              },
               "unrenderable_legacy_facts": {
                 "complete": true,
                 "pages": [],
@@ -11825,7 +12063,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "Active pack gbrain-base-v2@1.7.0+f1691ae3 is current (no successor declared)",
+            "message": "Active pack gbrain-base-v2@1.9.0+1c128f37 is current (no successor declared)",
             "name": "pack_upgrade_available",
             "priority": "hygiene",
             "status": "ok"
@@ -11833,7 +12071,7 @@
           {
             "category": "meta",
             "elapsed_ms": "<volatile>",
-            "message": "5 distinct typed values (pack gbrain-base-v2 declares 28)",
+            "message": "5 distinct typed values (pack gbrain-base-v2 declares 32)",
             "name": "type_proliferation",
             "priority": "hygiene",
             "status": "ok"
@@ -12000,7 +12238,7 @@
             "tier": "symptom"
           },
           {
-            "fix": "20 frontmatter issue(s). notes: 19 (YAML_PARSE=9, EMPTY_FRONTMATTER=1, NESTED_QUOTES=2, MISSING_CLOSE=2, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix applies the same safe fixes",
+            "fix": "20 frontmatter issue(s). notes: 19 (YAML_PARSE=9, EMPTY_FRONTMATTER=1, NESTED_QUOTES=2, MISSING_CLOSE=2, NON_STRING_FIELD=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (YAML_PARSE=1). Fix: gbrain repair frontmatter --source <id> previews the line fix for every file it can repair (and names the manual fix for the rest, such as a missing opening ---); on an unmanaged checkout gbrain frontmatter validate <source-path> --fix shows the same fixes and writes them with --yes",
             "name": "frontmatter_integrity",
             "priority": "hygiene",
             "status": "warn",
@@ -12032,9 +12270,9 @@
                   "host"
                 ]
               },
-              "why": "Previews the minimal line fix per file (safe quoting first; interpretations only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
+              "why": "Previews the minimal line fix per file (a change to a line somebody wrote only with --include-ambiguous) and prints the hash-bound apply command; it writes nothing."
             },
-            "fix": "14 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 13 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, NESTED_QUOTES=2, YAML_PARSE=3, MISSING_CLOSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous for interpretations after the safe pass).",
+            "fix": "14 file(s) have frontmatter gbrain repair frontmatter can fix: notes: 13 (FRONTMATTER_COMMENT_VALUE=1, needs_interpretation=4, NESTED_QUOTES=2, YAML_PARSE=3, MISSING_CLOSE=2, NULL_BYTES=2, SLUG_MISMATCH=1); plain: 1 (needs_interpretation=1). Preview with gbrain repair frontmatter --source notes; gbrain repair frontmatter --source plain (writes nothing; add --include-ambiguous to approve changes to lines somebody wrote).",
             "name": "frontmatter_repairable",
             "priority": "hygiene",
             "status": "warn",

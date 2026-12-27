@@ -33,7 +33,7 @@ widen it:
 **Registrations.** Every stdio registration uses `registrationProfile(harness)`
 in `src/core/mcp-registration.ts`: Codex pins `core` (25 pure memory tools,
 <5K tokens); Claude Code, opencode, and others pin `starter --advertise verbs`;
-the plugins keep `full`. `gbrain config set mcp.default_surface_<claude_code|codex|hermes> core|starter|full`
+the Claude Code plugins run `full --advertise verbs` and the Codex plugin `full` (`PLUGIN_PROFILE`; `GBRAIN_SURFACE` replaces the surface and drops the plugin's `--advertise`). `gbrain config set mcp.default_surface_<claude_code|codex|hermes> core|starter|full`
 overrides one harness's default (`config unset` restores it). `bootstrap hooks`
 never narrows an existing entry; the OpenClaw bundle runs bare `serve`.
 
@@ -63,8 +63,13 @@ the same way; a job queued before the surface was recorded keeps the full surfac
 it finishes. A queued or running job keeps the surface it was submitted under even if the
 operator later narrows the client; cancelling the job or withdrawing the grant stops it. `request_tools {tools}` describes only the parameters the caller's surface
 may pass. Structured fixes never name a parameter the caller's
-surface refuses (`page_not_found` offers a search instead of `include_deleted`);
-plain-text suggestions may still name one.
+surface refuses (`page_not_found` emits an `include_deleted` fix only when a
+caller-visible soft-deleted tombstone exists and the surface allows
+`include_deleted`, omitting the retry fix otherwise);
+plain-text suggestions may still name one. Tool descriptions returned by
+`tools/list` and `request_tools` also filter static cross-references through
+the session's callable tool predicate, so restricted or narrowed surfaces never
+advertise uncallable tools.
 
 **Session widening and opt-in packs.** On the owner's stdio pipe,
 `request_tools {pack}` loads an opt-in pack (`household`, `action-policy`,
@@ -128,7 +133,7 @@ never argue its way into a wider surface or the starter derivation.
 
 A memory or coding grant from `gbrain mcp provision` or a `gbrain agent register`
 preset stores `full` with `surface_set_by = install`: it calls the full surface
-but lists only the memory verbs, `correct` (when it can write) and `request_tools`. An operator rescope (any
+but lists only the memory verbs, `get_page`, `correct` (when it can write) and `request_tools`. An operator rescope (any
 surface) lists that surface in full.
 
 **Expected outcomes:**
@@ -418,9 +423,11 @@ call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search","a
 ## Temporary code-inspection availability
 
 `code_def`, `code_refs`, `code_callers`, `code_callees`, `code_blast`, and
-`code_flow` are temporarily restricted to explicitly trusted local callers.
-Remote and unset-trust calls receive an availability error before code storage
-or traversal caches are read. Remote search also omits optional code-graph
+`code_flow` are marked `localOnly` and temporarily restricted to explicitly
+trusted local callers. Remote HTTP MCP catalogs (`tools/list`, `request_tools`)
+do not advertise them and remote MCP calls return `unknown_tool`; direct
+in-handler remote or unset-trust calls still receive an availability error
+before code storage or traversal caches are read. Remote search also omits optional code-graph
 expansion. Rebuilding search chunks restores ordinary chunk retrieval; it does
 not lift this separate code-tool restriction. No remote permission override is
 available. Trusted local code commands retain their existing behavior.

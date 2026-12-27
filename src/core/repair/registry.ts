@@ -54,6 +54,7 @@ import { embeddingEffectsRepair } from './embedding-effects.ts';
 import { googleFileModesRepair } from './google-file-modes.ts';
 import { staleAtomsRepair } from './stale-atoms.ts';
 import { atomsRestoreRepair } from './atoms-restore.ts';
+import { hiddenDerivedPagesRepair } from './hidden-derived-pages.ts';
 import { atomFenceRowsRepair } from './atom-fence-rows.ts';
 import { extractorFactsRepair } from './extractor-facts.ts';
 import { unwithdrawnFactsRepair } from './unwithdrawn-facts.ts';
@@ -100,6 +101,7 @@ import { rowsBehindRepair } from './rows-behind.ts';
 import { factsHomeRepair } from './facts-home.ts';
 import { privateLabelsRepair, type PrivateLabelsLedger } from './private-labels.ts';
 import { openFactsApplyArgs, openFactsRepair, type OpenFactsRequest } from './open-facts.ts';
+import { pruneNoisyMentionsRepair } from './prune-noisy-mentions.ts';
 import type { ReadersRequest } from './readers.ts';
 import { generationsRepair, generationsSelectionArgv, type GenerationsSelection } from '../generations/repair.ts';
 import { lostFenceRowsRepair } from './lost-fence-rows.ts';
@@ -238,13 +240,20 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
       + 'that writes the canonical file back, its request id in the outcome); an atom that changed since reports changed_since_preview and stays deleted. '
       + 'The purge holds these atoms for 30 days after deletion. Runs only when named; never on upgrade.',
   },
+  'hidden-derived-pages': {
+    handler: hiddenDerivedPagesRepair, embeds: 'effect', checks: [], explicit_only: true, preview_bound: true,
+    summary: 'Restore standalone derived pages (dream patterns, entity pages, saved answers, notes) wrongly hidden by an input-purge cascade, '
+      + 'and clear stale needs_rederive marks left on restored pages (#13501). Preview prints exact restorable and held counts with a preview hash; '
+      + '--apply --expect <hash> restores exactly the previewed set and their own non-purged facts/takes, while keeping synthesized concepts, '
+      + 'restatements (atoms/events), and any page referencing explicit page_purges or fact_purges tombstones hidden. Runs only when named; never on upgrade.',
+  },
   'atom-fence-rows': {
     handler: atomFenceRowsRepair, embeds: 'effect', checks: ['atom_fence_rows'], explicit_only: true, preview_bound: true,
-    summary: 'Narrow to private the world atoms whose title, body or source_quote carries the claim of a fence row their source page shows only to the owner '
-      + '(a facts row whose visibility is not world, a takes row whose holder is not world), copied by an extraction that read the whole page. The preview lists '
-      + 'each atom with its source page and the row kinds and numbers, never the row text, and changes nothing. Preview-bound: --apply --expect <hash> sets '
-      + 'visibility: private on exactly the previewed set through a revision-bound put_page; an atom that changed since reports changed_since_preview. '
-      + 'Source pages stored in segments are not read (origin_unread). Runs only when named; never on upgrade.',
+    summary: 'Narrow what gbrain wrote for other readers (world atoms, timeline events, open loops, syntheses, brainstorm pages and drift reports) when its text or saved versions carry '
+      + 'the claim of a fence row its source page shows only to the owner (a facts row whose visibility is not world, a takes row whose holder is not world), or when it was written from such a row. '
+      + 'The preview lists each one with its source page and the row kinds and numbers, never the row text, and changes nothing. Preview-bound: --apply --expect <hash> sets '
+      + 'visibility: private on exactly the previewed pages through a revision-bound put_page and hides the loops (gbrain loops share <id> undoes one); one that changed since reports changed_since_preview. '
+      + 'Source pages stored in segments are not read (origin_unread); what may hold such a row in other words is named (events_unmatched), and so are deleted events that carry a row (events_deleted). Runs only when named; never on upgrade.',
   },
   'extractor-facts': {
     handler: extractorFactsRepair, embeds: 'none', checks: ['extractor_facts_expired'], explicit_only: true,
@@ -406,7 +415,7 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
   frontmatter: {
     handler: frontmatterRepair, embeds: 'effect', checks: ['git_held_files', 'frontmatter_repairable'], explicit_only: true, consent: 'destructive',
     summary: 'Fix files whose YAML frontmatter gbrain holds or reads only by guessing (#5988), and pages an older import stored wrong: per file the minimal '
-      + 'line change (safe: quoting a value as gbrain already reads it, NUL bytes, nested quotes; interpretive with --include-ambiguous: folded lines, '
+      + 'line change, shown before anything is written (safe: changes none of your lines; interpretive with --include-ambiguous: quoted values, NUL bytes, folded lines, '
       + 'duplicate keys, #-leading titles, a missing closing fence, a conflicting slug line, re-imports and rename re-binds). --only/--skip <path> '
       + 'select files. Preview-bound: --apply --expect <hash> --yes writes exactly the previewed bytes, imports them and clears the hold (managed '
       + 'sources commit through the Git effect; legacy sources back up first and print the commit step). Files no rule fixes are listed with the exact manual fix.',
@@ -519,13 +528,13 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
     consentText: {
       what: 'Resolve the previewed stuck publication recovery by keeping the chosen version of each blocked file',
       why: 'The preview listed each blocked file with its recorded prior and its bytes on disk and wrote their diff; the apply keeps the version the user chose so the owner can finish the recovery.',
-      risk: 'Both the disk bytes and the prior bytes are backed up under ~/.gbrain/backups/stuck-recovery/ before anything changes. --keep prior overwrites the edited file and lets the accepted write publish again; --keep disk keeps the edit and abandons the write (it ends conflict). Terminal requests are never changed.',
-      user_message: 'Resolve the stuck recovery as previewed? The other version is kept only in the backup directory',
+      risk: 'The disk bytes, the prior bytes and the write\'s request are backed up under ~/.gbrain/backups/stuck-recovery/ before anything changes. --keep prior overwrites the edited file and lets the accepted write publish again; --keep disk keeps the edit and abandons the write (it ends conflict). Terminal requests are never changed.',
+      user_message: 'Resolve the stuck recovery as previewed? The versions you do not keep, and what an abandoned write was given, stay only in the backup directory',
     },
     summary: 'Resolve a page publication recovery blocked on unexpected_file_bytes (#6650): a file that matches neither its recorded prior nor its '
       + 'published bytes, which stops every write on its worktree. The preview starts from the head blocker, lists each file of each blocked record '
       + '(prior and disk hash, size and mode) and writes a private diff to ~/.gbrain/backups/stuck-recovery/. --request-id <uuid> selects one request. '
-      + 'Apply on the owner host with --apply --expect <hash> --keep prior|disk --yes (no default): both versions are backed up first; prior writes the recorded '
+      + 'Apply on the owner host with --apply --expect <hash> --keep prior|disk --yes (no default): both versions and the write\'s request are backed up first; prior writes the recorded '
       + 'bytes back and the accepted write publishes again, disk keeps the edit and abandons the write (reconcile the page afterwards). A file over 24 MiB is '
       + 'hashed, copied and compared in pieces, and its diff is a bounded summary. A terminal request is '
       + 'refused (recovery_choice_refused). Runs only when named.',
@@ -799,6 +808,15 @@ const SPECS: Record<RepairKind, Omit<RepairKindSpec, 'kind'>> = {
       + 'Each cell comes back byte for byte from the newest version that held it, at its row number when free. --source narrows. The preview lists each '
       + 'page; --apply --expect <hash> --yes republishes exactly that set, one revision-bound put_page per page. Runs only when named; never on upgrade.',
   },
+  'prune-noisy-mentions': {
+    handler: pruneNoisyMentionsRepair, embeds: 'none', checks: [], explicit_only: true,
+    summary: 'Prune existing derived plain-text auto-mention edges (link_type=mentions AND link_source=mentions) targeting pages whose primary title is rejected '
+      + 'by the updated mention gazetteer gate (common English words, stopwords, punctuation/numeric noise, DEFAULT_IGNORE_LIST, mentions.ignore, mentions.exclude_slugs, '
+      + 'or below-min-length titles; respects mentions.allow). Dry-run by default: previews candidate edge counts and top noisy targets; --apply deletes in bounded '
+      + 'short-transaction batches (--batch-size, default 10000), safe to interrupt and resume idempotently on PGLite, Postgres, repo-less and git-backed brains. '
+      + 'Never touches explicit wikilinks, markdown links, manual add_link, mcp-remote-mention, typed_ner edges, git files, or pages. Targets that still have surviving '
+      + 'aliases in the gazetteer are preserved as a residual for gbrain extract --stale. Runs only when named; never on upgrade.',
+  },
 };
 
 export const REPAIR_REGISTRY: readonly RepairKindSpec[] = REPAIR_KINDS.map(kind => ({ kind, ...SPECS[kind] }));
@@ -884,7 +902,7 @@ export async function repairRunner(engine: BrainEngine, opts: { apply: boolean; 
       slugs?: string[]; noLlm?: boolean; maxLlmUsd?: number; deadline?: number; stop?: AbortSignal; recordDatabaseStops?: boolean;
       prefer?: 'file' | 'database'; requests?: string[]; allDrifted?: boolean; driftClass?: string; since?: string; held?: boolean; side?: string; state?: string; provenance?: string; cursor?: string; progress?: ProgressReporter;
       keep?: 'prior' | 'disk' | 'withdrawn'; requestId?: string; olderThan?: string; includeFailures?: boolean; force?: boolean; from?: string; close?: boolean; afterPage?: number; generations?: GenerationsSelection; day?: string; rules?: string[];
-      cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger; readers?: ReadersRequest; openFacts?: OpenFactsRequest } = {}): Promise<RepairResult> {
+      cwdPrefixes?: string[]; sessions?: string[]; principal?: string; privateLabelsLedger?: PrivateLabelsLedger; readers?: ReadersRequest; openFacts?: OpenFactsRequest; batchSize?: number } = {}): Promise<RepairResult> {
       const ctx = { engine, config, logger, dryRun: !opts.apply, remote: false, sourceId: scope.source_ids[0], writeWaitMs } as OperationContext;
       const spec = repairSpec(kind, opts.registry);
       return runRepair(ctx, spec.handler, scope, { apply: opts.apply, limit: run.limit, embeddingModel, sourceFlag: run.sourceFlag, spec,
@@ -894,11 +912,13 @@ export async function repairRunner(engine: BrainEngine, opts: { apply: boolean; 
           ...(kind === 'agent-session-facts' ? agentSessionFlagArgs(run).map(arg => shellQuote(arg)) : []),
           ...(run.readers ? [...(run.readers.slugsFile ? ['--slugs-file', run.readers.slugsFile.path] : []), '--readers', run.readers.readers,
             ...(run.readers.allowWithoutOwner ? ['--allow-without-owner'] : [])].map(arg => shellQuote(arg)) : []),
-          ...(run.openFacts ? openFactsApplyArgs(run.openFacts).map(arg => shellQuote(arg)) : [])],
+          ...(run.openFacts ? openFactsApplyArgs(run.openFacts).map(arg => shellQuote(arg)) : []),
+          ...(run.batchSize !== undefined ? ['--batch-size', String(run.batchSize)] : []),
+          ...(kind === 'prune-noisy-mentions' && run.limit !== undefined ? ['--limit', String(run.limit)] : [])],
         explicit: run.explicit, expect: run.expect, includeAmbiguous: run.includeAmbiguous, includeCrossEntity: run.includeCrossEntity, only: run.only, skip: run.skip, slugs: run.slugs, noLlm: run.noLlm,
         maxLlmUsd: run.maxLlmUsd, deadline: run.deadline, ...(run.stop ? { stop: run.stop } : {}), ...(run.recordDatabaseStops ? { recordDatabaseStops: true } : {}), prefer: run.prefer, requests: run.requests, allDrifted: run.allDrifted, driftClass: run.driftClass, since: run.since,
         held: run.held, side: run.side, state: run.state, provenance: run.provenance, cursor: run.cursor, progress: run.progress, keep: run.keep, requestId: run.requestId, olderThan: run.olderThan, includeFailures: run.includeFailures, force: run.force, from: run.from, close: run.close, afterPage: run.afterPage, generations: run.generations, day: run.day, rules: run.rules,
-        cwdPrefixes: run.cwdPrefixes, sessions: run.sessions, principal: run.principal, privateLabelsLedger: run.privateLabelsLedger, readers: run.readers, openFacts: run.openFacts });
+        cwdPrefixes: run.cwdPrefixes, sessions: run.sessions, principal: run.principal, privateLabelsLedger: run.privateLabelsLedger, readers: run.readers, openFacts: run.openFacts, batchSize: run.batchSize });
     },
   };
 }

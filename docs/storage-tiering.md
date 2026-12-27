@@ -55,6 +55,7 @@ When storage configuration is present, `gbrain sync` automatically manages `.git
 
 - Adds missing `db_only` directory patterns to `.gitignore`.
 - A file under a `db_only` directory that git already tracked before the declaration stays tracked and shows as modified once the database updates it; untrack it with `gbrain git commit-push --untrack -m "<msg>" -- <dir>`, which keeps the files on disk ([untrack](guides/shared-checkout-git.md#untrack)). While it stays tracked, a label repair on its page sticks, and a commit to the file never widens the page: a privacy label the row holds and the file does not state is kept (a label the file states applies). A managed sync never soft-deletes a live page under a declared `db_only` directory because its file left Git (untracked, ignored or gone): the database copy is canonical (#7324).
+- Re-importing (`gbrain import`) or syncing (`gbrain sync`, managed or unmanaged) an inline Markdown file under a declared `storage.db_only` path preserves omitted DB-managed fences (`## Takes`, `## Facts`, `## Links`) and omitted stored privacy labels from the stored database page (#11182). Incoming content is compared outside omitted managed fences, so an unchanged file skips as a no-op (preserving `content_hash`, `knowledge_revision`, and active rows with zero `generation_held`) and a genuine edit outside those fences carries the stored fences onto the updated database page without writing DB-managed fences back to disk. If the incoming file supplies any marker for a fence kind outside Markdown code (including an explicit empty fence to retire rows), that kind is owned by the incoming file; if an omitted stored fence is unbalanced or malformed, the import fails closed with `invalid_fence` (`unparseable`) so the stored fence is not overwritten. File imports resolve `storage.db_only` from the destination source's configured checkout root (`sources.local_path` or `sync.repo_path`) first, consulting an external import directory's `gbrain.yml` only when the destination source has no configured root.
 - Idempotent — re-running adds no duplicate entries.
 - Stable comment header so the managed block is grep-able.
 - Skipped on `--dry-run` (don't mutate disk in preview mode).
@@ -71,7 +72,8 @@ When storage configuration is present, `gbrain sync` automatically manages `.git
 Related doctor coverage: `undeclared_db_only_pages` warns about DB pages with no
 backing file that sit outside every declared `db_only` path. The engine's own
 derive-phase output prefixes (`life/events/`, `atoms/`, `concepts/`, `extracts/`,
-`dream-cycle-summaries/`, and the drift phase's `reports/drift-<date>` report) count as implicitly declared for that check, so healthy
+`dream-cycle-summaries/`, `synthesis/` for saved think answers, and the drift phase's `reports/drift-<date>` report) count as
+implicitly declared for that check, so healthy
 brains stay quiet without adding them to `gbrain.yml`. They are NOT auto-added to
 `.gitignore` — only explicitly declared `db_only` dirs are. Google and GitHub
 connector sources running under managed persistence without a worktree binding
@@ -375,8 +377,11 @@ The reserved status file starts with `GBRAIN EXPORT INCOMPLETE`. Its final line 
 the current run did not produce a complete new export; an occupied-path refusal
 leaves an earlier completed export unchanged. A missing completion line or malformed
 status marks newly published output as incomplete: preserve it for inspection and
-retry into a **fresh** directory. Do not import a partial
-export. Interruption or I/O failure can leave complete individual files plus the
+retry into a **fresh** directory. `gbrain import` and a plain-directory source
+sync refuse a directory whose status file is not complete; a single file of it can
+still be imported by path. A source that has synced before still takes its new files,
+but each sync fails until you deal with the status file. If the folder is your own
+notes and only a restore into it stopped, delete `.gbrain-export-status`. Interruption or I/O failure can leave complete individual files plus the
 incomplete marker; retry never deletes these or tries to guess ownership. Only a
 completed run prints `Exported N pages` (or `Restored N pages`).
 

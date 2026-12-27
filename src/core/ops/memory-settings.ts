@@ -16,6 +16,7 @@ import { hostFix } from './op-fix.ts';
 import { opAllowedForBoundClient } from './context.ts';
 import { hasScope } from '../scope.ts';
 import { callerMember, ownerSpeaksForItself } from '../access/member-facts.ts';
+import { appliesRemoteReadPolicy, callerIsOwner } from '../search/private-visibility.ts';
 import { buildAmbientWritebackSection } from '../facts/writeback-instructions.ts';
 import { CAPTURE_GATE_LANES, CAPTURE_LANE_LABELS, captureGateDecision, resolveWritebackConfig, type WritebackMode } from '../facts/writeback-config.ts';
 import {
@@ -74,8 +75,9 @@ function ruleFor(res: AgentWritebackResolution, mode: WritebackMode, ctx: Operat
     transientTtl: res.operator.transient_ttl,
     visibility: res.operator.visibility,
     extractFactsAvailable: callerCan(ctx, EXTRACT_FACTS_OP),
+    recallAvailable: callerCan(ctx, { name: 'recall', scope: 'read', mutating: false }),
     origin,
-    ...(ctx.remote !== false && callerMember() && !ownerSpeaksForItself(ctx) ? { member: true } : {}),
+    ...(appliesRemoteReadPolicy(ctx.remote) && callerMember() && !(ownerSpeaksForItself(ctx) || (ctx.remote === false && callerIsOwner())) ? { member: true } : {}),
   });
 }
 

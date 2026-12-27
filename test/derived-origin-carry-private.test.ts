@@ -340,7 +340,7 @@ for (const kind of testBackends()) {
       expect((await importFromContent(engine, page, ['---', 'title: joined', 'type: note', `derived_from: [${first}.md, ${last}.md]`, '---', '# joined', '',
         `Harbor ledger planning notes ${canaryOf(k, 'digest')} for the roadmap.`].join('\n'), { sourceId: SRC, noEmbed: true })).status).toBe('imported');
       await engine.executeRaw("UPDATE pages SET deleted_at = now() - interval '100 hours' WHERE source_id=$1 AND slug LIKE 'wide/%' AND slug <> $2", [SRC, page]);
-      const result = await purgeDeletedPagesCoordinated(engine, 72, { automatic: true });
+      const result = await purgeDeletedPagesCoordinated(engine, 72, { automatic: true, allowBulkPurge: true });
       expect(result.slugs).toEqual(expect.arrayContaining([first, last]));
       expect((await fm(page)).visibility).toBe('private');
       __resetPrivateVisibilityCacheForTests();
@@ -537,7 +537,7 @@ for (const kind of testBackends()) {
       const doctor = await checkDerivedOriginParked(engine);
       expect(doctor.message).toContain(command);
       expect((doctor.details as { origins: Array<{ slug: string; finish_argv?: string[] }> }).origins.find(o => o.slug === origin)?.finish_argv)
-        .toEqual(['gbrain', 'delete', origin, '--purge', '--source-id', SRC]);
+        .toEqual(['gbrain', 'delete', origin, '--purge', '--source-id', SRC, '--dry-run']);
       expect(await tombstones()).toEqual([]);
       const second = randomUUID();
       const done = JSON.parse((await localCall('delete_page', { slug: origin, purge: true, request_id: second, expected_revision: await revision(origin) })).text);

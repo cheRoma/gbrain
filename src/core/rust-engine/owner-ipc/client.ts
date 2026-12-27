@@ -32,6 +32,7 @@ import { requestSignal } from '../../request-signal.ts';
 import { OperationError } from '../../ops/contract.ts';
 import { readDeadline } from '../../read-deadline.ts';
 import { currentStatementDeadline } from '../../statement-deadline.ts';
+import { assertReservedConfigWrite, isReservedConfigKey } from '../../config-snapshot.ts';
 import { callerAccessRecord } from '../../search/private-visibility.ts';
 import { isRemoteCaller } from '../../remote-caller.ts';
 import { currentSubmissionAuthority } from '../../minions/submission-authority.ts';
@@ -41,6 +42,7 @@ import { peerCredSupport, peerUid, type PeerCredSupport } from '../../cli-socket
 import type { Capability } from '../../engine-capabilities.ts';
 import { capabilityMissing } from '../errors.ts';
 import { RUST_ENGINE_MEMBERS } from '../members.ts';
+import { snapshotArrayArgs } from '../call-snapshot.ts';
 import { STORE_MEMBERS } from '../store-members/index.ts';
 import { decodeError, decodeValue, encodeValue, OwnerIpcEncodeError, type Wire } from './codec.ts';
 import {
@@ -320,6 +322,9 @@ export function connectOwner(legacySocketPath: string, opts: ConnectOwnerOptions
         return Promise.reject(ownerIpcRefusal(member, 'a remote caller\'s write is not sent to the brain owner'));
       }
       if (closed || !hello) return Promise.reject(ownerGone(member, hello?.pid ?? null, false));
+      // The scope that allows a reserved config write lives in this process, so it is checked here and named to the owner.
+      const reserved = kind === 'call' && (member === 'setConfig' || member === 'unsetConfig') && isReservedConfigKey(String(args[0]));
+      if (reserved) try { assertReservedConfigWrite(String(args[0])); } catch (error) { return Promise.reject(error); }
       const id = nextId++;
       const startedAt = Date.now();
       const callbacks = new Map<string, (...args: unknown[]) => void>();
@@ -354,7 +359,7 @@ export function connectOwner(legacySocketPath: string, opts: ConnectOwnerOptions
       const line = frameLine({ t: kind, id, [kind === 'fn' ? 'name' : 'member']: member, args: wireArgs,
         ...(deadlineAt !== undefined ? { deadline_at: deadlineAt } : {}),
         ...(readDeadlineAt !== undefined ? { read_deadline_at: readDeadlineAt } : {}),
-        ...(access ? { access } : {}) });
+        ...(access ? { access } : {}), ...(reserved ? { reserved } : {}) });
       if (line === null) return Promise.reject(ownerIpcRefusal(member, `its arguments are larger than ${OWNER_IPC_MAX_FRAME_BYTES} bytes, the most the owner socket carries`));
       return new Promise((resolveCall, rejectCall) => {
         let grace: DeadlineTimer | undefined;
@@ -480,7 +485,10 @@ export function installOwnerClient(engine: object, connection: OwnerConnection, 
       : member === 'countPagesBy'
         ? (...args: unknown[]) => countPagesByThroughOwner(connection, args)
         : (...args: unknown[]) => connection.request('call', member, args);
-    const value = !rejoin ? direct : async function viaOwner(...args: unknown[]): Promise<unknown> {
+    const value = !rejoin ? direct : async function viaOwner(...callArgs: unknown[]): Promise<unknown> {
+      // Copied here, before the election can make this call wait: the caller may reuse its arrays meanwhile. This is an
+      // async function, so a copy that fails (an array the caller revoked) ends the call as a rejection, not a throw.
+      const args = snapshotArrayArgs(member, callArgs);
       if (connection.closed) {
         // Once this process is the owner the call runs in process, where nothing else checks it, so a call cancelled or
         // past its deadline during the election must end here.

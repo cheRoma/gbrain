@@ -84,6 +84,9 @@ export interface LongPromptTier {
  */
 export const ANTHROPIC_LONG_PROMPT_THRESHOLD_TOKENS = 100_000;
 
+/** OpenAI's long-context boundary: prompts > 272,000 input tokens bill the whole request at long-context rates (developers.openai.com/api/docs/pricing, verified 2026-12-23). */
+const OPENAI_LONG_PROMPT_THRESHOLD_TOKENS = 272_000;
+
 /**
  * The flat rates a request of `inputTokens` prompt tokens pays: the
  * `long_prompt` tier when the prompt exceeds its threshold, else the base
@@ -159,7 +162,18 @@ export const ANTHROPIC_CACHE_READ_MULT_OVERRIDES: Record<string, number> = {
   // Sonnet 5.5 bills cache hits at 0.05x base input ($0.10/MTok on $2),
   // checked 2026-11-19 against the published Sonnet 5.5 price list (#9775).
   'anthropic:claude-sonnet-5-5': 0.05,
+  // Opus 5.6 and Sonnet 5.6 bill cache hits at 0.05x base input ($0.20/MTok
+  // on $4, $0.10/MTok on $2), checked 2026-12-23 against
+  // platform.claude.com's pricing page (#13105).
+  'anthropic:claude-opus-5-6': 0.05,
+  'anthropic:claude-sonnet-5-6': 0.05,
 };
+
+/**
+ * Version stamp for CANONICAL_PRICING (shared across local usage ledgers and
+ * pricing responses; bump whenever a rate or tier in CANONICAL_PRICING changes).
+ */
+export const CANONICAL_PRICING_VERSION = '2026-12-23.v1' as const;
 
 /**
  * Canonical price table. Keys are provider-prefixed (`provider:model`),
@@ -183,6 +197,8 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // per-token rate as 4.8 (released 2026-05-28) — closes gbrain#1819.
   // Opus 5.5 (released 2026-09-22): $4 in / $20 out, cache writes 1.25x
   // ($5). Fast mode ($8/$40) is not modeled. Closes gbrain#5359.
+  // Opus 5.6 (released 2026-12-21) keeps the 5.5 rates.
+  'anthropic:claude-opus-5-6':            anthro( 4.00, 20.00, ANTHROPIC_CACHE_READ_MULT_OVERRIDES['anthropic:claude-opus-5-6']),
   'anthropic:claude-opus-5-5':            anthro( 4.00, 20.00, ANTHROPIC_CACHE_READ_MULT_OVERRIDES['anthropic:claude-opus-5-5']),
   'anthropic:claude-opus-5':              anthro( 5.00, 25.00),
   'anthropic:claude-opus-4-8':            anthro( 5.00, 25.00),
@@ -191,7 +207,8 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // Sonnet 5 / 5.5: $2 in / $10 out. Anthropic made Sonnet 5's launch
   // price the standard rate — the scheduled 2026-09-01 increase to $3/$15
   // did not happen (pricing page footnote). Sonnet 5.5 (released
-  // 2026-09-28) ships at the same rate.
+  // 2026-09-28) and Sonnet 5.6 (2026-12-21) ship at the same rate.
+  'anthropic:claude-sonnet-5-6':          anthro( 2.00, 10.00, ANTHROPIC_CACHE_READ_MULT_OVERRIDES['anthropic:claude-sonnet-5-6']),
   'anthropic:claude-sonnet-5-5':          anthro( 2.00, 10.00, ANTHROPIC_CACHE_READ_MULT_OVERRIDES['anthropic:claude-sonnet-5-5']),
   'anthropic:claude-sonnet-5':            anthro( 2.00, 10.00),
   'anthropic:claude-sonnet-4-6':          anthro( 3.00, 15.00),
@@ -215,13 +232,19 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // ── OpenAI ─────────────────────────────────────────────────────────────
   'openai:gpt-4o':                        { input:  2.50, output: 10.00 },
   'openai:gpt-4o-mini':                   { input:  0.15, output:  0.60 },
-  'openai:gpt-5':                         { input:  5.00, output: 20.00 },
-  // gpt-5.2: rates from the OpenAI recipe chat touchpoint (verified
-  // 2026-04-20). Needed here because it's the cross-modal DEFAULT_SLOTS
-  // slot-A model — without a canonical entry estimateCost silently drops
-  // slot A from the --max-usd pre-flight and est_cost_usd audit rows.
-  'openai:gpt-5.2':                       { input:  1.25, output: 10.00 },
-  'openai:gpt-5.5':                       { input:  4.00, output: 16.00 },
+  'openai:gpt-5':                         { input:  1.25, output: 10.00, cache_read: 0.125 },
+  // gpt-5.2: OpenAI API Standard table rates ($1.75/1M input, $14.00/1M output, $0.175/1M cached input).
+  // Needed here because it's the cross-modal DEFAULT_SLOTS slot-A model —
+  // without a canonical entry estimateCost silently drops slot A from the
+  // --max-usd pre-flight and est_cost_usd audit rows.
+  'openai:gpt-5.2':                       { input:  1.75, output: 14.00, cache_read: 0.175 },
+  // gpt-5.5: Standard table rates (developers.openai.com/api/docs/pricing, checked 2026-12-23).
+  'openai:gpt-5.5':                       {
+    input: 5.00,
+    output: 30.00,
+    cache_read: 0.50,
+    long_prompt: { threshold_tokens: OPENAI_LONG_PROMPT_THRESHOLD_TOKENS, input: 10.00, output: 45.00, cache_read: 1.00 },
+  },
   // gpt-5.6 family (GA 2026-07-09; rates cross-checked 2026-08-17 across
   // aggregator trackers — re-verify against platform.openai.com/pricing at
   // next release). The bare `gpt-5.6` id is OpenAI's rolling alias for the
@@ -230,7 +253,13 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // as defaults, so budget caps never fail closed on a discovered model.
   'openai:gpt-5.6':                       { input:  5.00, output: 30.00 },
   'openai:gpt-5.6-sol':                   { input:  5.00, output: 30.00 },
-  'openai:gpt-5.6-terra':                 { input:  2.50, output: 15.00 },
+  // gpt-5.6-terra: Standard table rates (developers.openai.com/api/docs/pricing, checked 2026-12-23).
+  'openai:gpt-5.6-terra':                 {
+    input: 2.00,
+    output: 12.00,
+    cache_read: 0.20,
+    long_prompt: { threshold_tokens: OPENAI_LONG_PROMPT_THRESHOLD_TOKENS, input: 4.00, output: 18.00, cache_read: 0.40 },
+  },
   'openai:gpt-5.6-luna':                  { input:  0.20, output:  1.20 },
   // gpt-6.1-sol: list rate from platform.openai.com/docs/models/gpt-6.1-sol
   // (checked 2026-10-06; short-context standard tier). Priced so the fence
@@ -240,11 +269,25 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   // (re-checked 2026-12-01; standard tier + cached input). Priced so the
   // skill resolver's model picker meters exactly and tier discovery can pick it.
   'openai:gpt-6.2-sol':                   { input:  2.00, output: 10.00, cache_read: 0.10 },
-  // gpt-6-astra and gpt-6.2-astra: list rates from developers.openai.com/api/docs/models/<id>
-  // (re-checked 2026-12-01; standard tier + cached input). Priced so the skill
-  // resolver's model picker meters exactly. Tier discovery ignores the astra suffix.
+  // gpt-6-astra, gpt-6.2-astra, and gpt-6.3-astra: list rates from
+  // developers.openai.com/api/docs/models/gpt-6.3-astra (gpt-6.3-astra verified
+  // 2026-12-11; short-context <=272K $8/$40/$0.40, long-context >272K $16/$60/$0.80).
+  // Cache-write retention tiers (30m $10/$20, 12h $20/$40) are omitted from the
+  // canonical row so usage-ledger events with measured writes fail closed as unknown
+  // when retention is unspecified. Tier discovery ignores the astra suffix.
   'openai:gpt-6-astra':                   { input: 10.00, output: 50.00 },
   'openai:gpt-6.2-astra':                 { input:  8.00, output: 40.00, cache_read: 0.40 },
+  'openai:gpt-6.3-astra':                 {
+    input: 8.00,
+    output: 40.00,
+    cache_read: 0.40,
+    long_prompt: {
+      threshold_tokens: OPENAI_LONG_PROMPT_THRESHOLD_TOKENS,
+      input: 16.00,
+      output: 60.00,
+      cache_read: 0.80,
+    },
+  },
   // gpt-6.1-terra: list rate from developers.openai.com/api/docs/models/gpt-6.1-terra
   // (checked 2026-12-01; standard tier + cached input).
   'openai:gpt-6.1-terra':                 { input:  1.00, output:  5.00, cache_read: 0.05 },
@@ -270,17 +313,20 @@ export const CANONICAL_PRICING: Record<string, ModelPricing> = {
   'google:gemini-2.5-flash':              { input:  0.30, output:  2.50 },
   'google:gemini-2.5-flash-lite':         { input:  0.10, output:  0.40 },
   // Gemini 3.5 Flash-Lite: Google's named replacement for 2.5-flash and the
-  // recipe's chat default. Standard paid tier, checked 2026-11-19 at
+  // recipe's chat default. Standard paid tier, checked 2026-12-23 at
   // https://ai.google.dev/gemini-api/docs/pricing.
-  'google:gemini-3.5-flash-lite':         { input:  0.30, output:  2.50 },
+  'google:gemini-3.5-flash-lite':         { input:  0.30, output:  2.50, cache_read: 0.03 },
   // Gemini 3.8 Flash + Gemini 4 family: Paid Tier + implicit context-caching
-  // rates verified 2026-12-01 at https://ai.google.dev/gemini-api/docs/pricing
-  // (gemini-3.8-flash promo rates through 2026-12-31; $1.50/$7.50/$0.15 from 2027-01-01).
-  'google:gemini-3.8-flash':              { input:  0.75, output:  3.75, cache_read: 0.075 },
-  'google:gemini-4-hydrogen':             { input:  1.50, output:  7.50, cache_read: 0.075 },
-  'google:gemini-4-carbon':               { input:  4.00, output: 20.00, cache_read: 0.20 },
-  'google:gemini-4-argon':                { input:  4.00, output: 20.00, cache_read: 0.20 },
-  'google:gemini-4-neon':                 { input:  3.00, output: 15.00, cache_read: 0.15 },
+  // rates verified 2026-12-01 at https://ai.google.dev/gemini-api/docs/pricing.
+  // gemini-3.8-flash holds the rate billed from 2027-01-01 (re-checked
+  // 2026-12-23); through 2026-12-31 Google bills half of it.
+  // Gemini 4 cache writes bill 1.25x input from 2027-01-12. Google's usage
+  // data carries no written-token count, so a normal call counts them as input.
+  'google:gemini-3.8-flash':              { input:  1.50, output:  7.50, cache_read: 0.15 },
+  'google:gemini-4-hydrogen':             { input:  1.50, output:  7.50, cache_read: 0.075, cache_write: 1.875 },
+  'google:gemini-4-carbon':               { input:  4.00, output: 20.00, cache_read: 0.20, cache_write: 5.00 },
+  'google:gemini-4-argon':                { input:  4.00, output: 20.00, cache_read: 0.20, cache_write: 5.00 },
+  'google:gemini-4-neon':                 { input:  3.00, output: 15.00, cache_read: 0.15, cache_write: 3.75 },
 
   // ── Together / DeepSeek / xAI / Meta (cross-modal-eval panel) ──────────
   'together:meta-llama/Llama-3.3-70B-Instruct-Turbo': { input: 0.88, output: 0.88 },

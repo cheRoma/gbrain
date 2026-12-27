@@ -2,6 +2,7 @@ import { PENDING_IMPORT, pendingImportRefusal } from './pending-import.ts';
 import { deferredWaiting } from './refresh-barrier.ts';
 import { withSupersedes } from './import-deferral.ts';
 import { withAdoptedLocalEdit } from './local-edit-adoption.ts';
+import { FAST_IMPORT_OPERATION, prepareFastImportHeadMutation, withFastImportedHead } from './fast-import-head.ts';
 import type { BrainEngine } from '../engine.ts';
 import type { GBrainConfig } from '../config.ts';
 import { OperationError } from '../ops/contract.ts';
@@ -37,6 +38,11 @@ import { heldFileDiagnostic, storedCheckoutRefusal } from './verb-errors.ts';
 import { isMissingPageMessage } from './page-identity.ts';
 import { registerPersistenceConsumerConfig } from '../embedding-disabled.ts';
 import { sharedFileAudienceReason } from './publication-failure.ts';
+import { storedEditRefusal } from './page-edit.ts';
+import { storedTrustLoweringRefusal } from '../trust/page-write.ts';
+import { withPaidCallsOff } from '../paid-calls-off.ts';
+import { TIMELINE_OMISSION_CODE, storedTimelineOmissionRefusal } from './timeline-omission.ts';
+import { storedLargePageRefusal } from './large-page-guard.ts';
 
 interface Service { consumer: PersistenceConsumerLike; heartbeat?: ConsumerHeartbeat; stopping: boolean; unregisterStop?: () => void; unregisterReopen?: () => void; }
 const services = new WeakMap<BrainEngine, Service>();
@@ -85,8 +91,10 @@ export function registerMutationPreparer(operation: string, prepare: PrepareMuta
  * phase clock, which carries the preparation's cancellation to every preparer's `enterClaimStep` boundaries.
  */
 export async function preparePersistedMutation(e: BrainEngine, row: WriteRequest, cfg: GBrainConfig, signal?: AbortSignal, clock?: ClaimPhaseClock) {
-  // GST-1601: a write prepared again after its page's local edit was adopted names the adoption on its receipt.
-  return withAdoptedLocalEdit(row, await prepareByOperation(e, row, cfg, signal, clock));
+  // GST-1601 / GST-5715: a write prepared again after local-edit adoption or inline fast-import names it on its receipt.
+  // A client whose paid model calls are off (paid-calls-off.ts) gets a preparation that makes none, whoever runs it.
+  const prepared = await withPaidCallsOff(row.authority?.paidCallsOff ? { touched: false } : null, () => prepareByOperation(e, row, cfg, signal, clock));
+  return await withFastImportedHead(e, row, withAdoptedLocalEdit(row, prepared));
 }
 async function prepareByOperation(e: BrainEngine, row: WriteRequest, cfg: GBrainConfig, signal?: AbortSignal, clock?: ClaimPhaseClock) {
   assertMutationProtocol(row);
@@ -97,14 +105,14 @@ async function prepareByOperation(e: BrainEngine, row: WriteRequest, cfg: GBrain
     return registered.prepare(e, row, cfg, signal, clock);
   }
   if (row.target_kind === 'skill_bundle') {
-    if (['put_skill', 'delete_skill'].includes(row.operation)) return (await import('../shared-skills/publication.ts')).prepareSharedSkillMutation(e, row, cfg);
+    if (['put_skill', 'delete_skill', 'put_skill_git', 'delete_skill_git'].includes(row.operation)) return (await import('../shared-skills/publication.ts')).prepareSharedSkillMutation(e, row, cfg);
     throw new OperationError('unsupported_mutation_protocol', 'No compatible skill mutation preparer is registered.', `Request ${row.request_id} (${row.operation}) was accepted by a gbrain version whose preparer this one lacks, so it has not run. Run gbrain upgrade on every host that serves this brain; the request stays journaled and resumes after the upgrade.`);
   }
   if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_atom_')) return (await import('./atom-maintenance.ts')).prepareManagedAtomMutation(e, row, cfg);
   if (row.operation === 'submit_job' && row.intent?.kind === 'managed_generation_activate') return (await import('../generations/managed.ts')).prepareGenerationActivation(e, row);
   if (row.operation === 'submit_job' && row.intent?.kind === 'managed_generation_restore') return (await import('../generations/repair.ts')).prepareGenerationRestore(e, row);
   if (row.operation === 'submit_job' && row.intent?.kind === 'managed_generation_retire') return (await import('../generations/managed-retire.ts')).prepareGenerationRetireMember(e, row, cfg);
-  if (row.operation === 'extract_facts' && String(row.intent?.kind).startsWith('managed_facts_')) return (await import('./facts-prepare.ts')).prepareManagedFactsMutation(e, row, cfg);
+  if (row.operation === 'extract_facts' && String(row.intent?.kind).startsWith('managed_facts_')) return (await import('./facts-prepare.ts')).prepareManagedFactsMutation(e, row, cfg, signal, clock);
   if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('connector_v2_')) return (await import('./connector-sync.ts')).prepareConnectorMutation(e, row);
   if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_connector_')) return (await import('./connector-sync.ts')).prepareOutdatedConnectorMutation(e, row);
   if (row.operation === 'put_page' && row.intent?.kind === 'canonical_reconcile') return (await import('./reconcile-prepare.ts')).prepareReconcileMutation(e, row, cfg);
@@ -113,6 +121,7 @@ async function prepareByOperation(e: BrainEngine, row: WriteRequest, cfg: GBrain
   if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_sync_')) return (await import('./sync-prepare.ts')).prepareManagedSyncMutation(e, row, cfg, clock);
   if (row.operation === 'submit_job' && String(row.intent?.kind).startsWith('managed_maintenance_')) return (await import('./prepared-maintenance.ts')).prepareMaintenanceMutation(e, row, cfg, clock);
   if (row.operation === 'put_page' && row.intent?.kind === 'managed_file_import') return (await import('./import-prepare.ts')).prepareManagedImportMutation(e, row, cfg);
+  if (row.operation === FAST_IMPORT_OPERATION) return prepareFastImportHeadMutation(e, row, cfg, signal, clock);
   if (row.operation === 'put_page' && row.intent?.kind === 'managed_file_repair') return (await import('./file-repair.ts')).prepareManagedFileRepairMutation(e, row, cfg);
   if (row.operation === 'remember') return (await import('./memory-mutations.ts')).prepareMemoryMutation(e, row, cfg, signal, clock);
   if (row.operation === 'forget' || row.operation === 'forget_fact') return (await import('./forget-prepare.ts')).prepareForgetMutation(e, row, cfg, signal);
@@ -123,7 +132,7 @@ async function prepareByOperation(e: BrainEngine, row: WriteRequest, cfg: GBrain
   if (row.operation === 'relink_facts') return (await import('../facts/relink-publish.ts')).prepareRelinkMutation(e, row, cfg);
   if (row.operation === 'retire_connector_facts') return (await import('./connector-fact-retirement.ts')).prepareConnectorFactRetirement(e, row, cfg);
   if (['takes_add','takes_update','takes_supersede','takes_resolve','takes_remove'].includes(row.operation)) return (await import('./takes-prepare.ts')).prepareTakesMutation(e,row,cfg);
-  if (['add_tag','remove_tag','add_timeline_entry'].includes(row.operation)) return prepareSemanticPageMutation(e, row, cfg);
+  if (['add_tag','remove_tag','add_timeline_entry'].includes(row.operation)) return prepareSemanticPageMutation(e, row, cfg, signal, clock);
   if (row.operation === 'add_link' || row.operation === 'remove_link') return (await import('./manual-links.ts')).prepareManualLinkMutation(e, row, cfg);
   if (row.operation === 'append_page') return (await import('./page-upload.ts')).withStagedBodyIf(e, row, async () => (await import('./page-append.ts')).prepareAppendMutation(e, row, cfg, signal, clock));
   if (['put_page','capture','delete_page','restore_page','revert_version','edit_page'].includes(row.operation)) return withValidTimeAdvisory(row, withChangeReason(row, await withSupersedes(row, await preparePageMutation(e, row, cfg, undefined, signal,
@@ -171,6 +180,11 @@ export function startPersistenceConsumer(engine: BrainEngine, config: GBrainConf
   // The consumer's publications (embeddings included) run in its engine's scope (engine-scope.ts).
   withEngineScope(engine, () => consumer.start());
   return consumer;
+}
+/** #13794: `finishCliTeardown` calls this before it disconnects: with no process that keeps running, nobody else would commit what the command wrote. */
+export async function commitBeforeCliExit(engine: object): Promise<void> {
+  const service = services.get(engine as BrainEngine);
+  if (service && !service.stopping && service.consumer instanceof PersistenceConsumer) await service.consumer.commitBeforeExit();
 }
 export async function stopPersistenceConsumer(engine: BrainEngine): Promise<void> {
   const service = services.get(engine);
@@ -446,14 +460,26 @@ export function writeResponse(row: WriteRequest, hints: { retryAfterMs?: number 
   }
   // #6693: a write refused while its page's file awaited import says so, with the wait (remember) or the sync to run first.
   if (isTerminal(row) && reason === 'source_changed' && (row.error_detail as { origin?: unknown } | null | undefined)?.origin === PENDING_IMPORT) {
-    const pending = pendingImportRefusal(row, row.authority?.remote === true);
+    const replayable = row.operation === 'remember' && typeof (row.intent as { entity_slug?: unknown } | null)?.entity_slug === 'string';
+    const pending = pendingImportRefusal(row, row.authority?.remote === true, undefined, undefined, { replayable });
     Object.assign(error, { suggestion: pending.suggestion, fix: pending.fix, reason: pending.reason, detail: pending.detail, docs: pending.docs ?? error.docs });
+  }
+  if (isTerminal(row) && reason === 'source_changed' && (row.error_detail as { origin?: unknown } | null | undefined)?.origin === 'uncommitted_local_edit') {
+    Object.assign(error, { reason: 'uncommitted_local_edit', detail: 'file_database_drift', retryable: false, docs: 'docs/guides/write-refusals.md#uncommitted_local_edit' });
   }
   // A shared-file audience refusal (shared-skills/publication.ts) answers with the closed reason it was stored with.
   const audience = isTerminal(row) && reason === 'local_conflict' ? sharedFileAudienceReason(row.error_detail) : undefined;
   if (audience) error.reason = audience;
   const checkout = isTerminal(row) ? storedCheckoutRefusal((row.error_detail as { origin?: unknown } | null | undefined)?.origin, row.source_id, row.slug || null) : undefined;
   if (checkout) Object.assign(error, { suggestion: checkout.suggestion, fix: checkout.fix, detail: checkout.detail, docs: checkout.docs });
+  const editRef = isTerminal(row) ? storedEditRefusal(row.error_detail) : undefined;
+  if (editRef) Object.assign(error, { ...(editRef.detail ? { detail: editRef.detail } : {}), ...(editRef.suggestion ? { suggestion: editRef.suggestion } : {}), docs: editRef.docs });
+  const trustRef = isTerminal(row) && reason === 'trust_lowering_refused' ? storedTrustLoweringRefusal(row) : undefined;
+  if (trustRef) Object.assign(error, { suggestion: trustRef.suggestion, why: trustRef.why, docs: trustRef.docs, ...(trustRef.detail ? { detail: trustRef.detail } : {}), ...(trustRef.fix ? { fix: trustRef.fix } : {}) });
+  const timelineRef = isTerminal(row) && reason === TIMELINE_OMISSION_CODE ? storedTimelineOmissionRefusal(row) : undefined;
+  if (timelineRef) Object.assign(error, { suggestion: timelineRef.suggestion, why: timelineRef.why, docs: timelineRef.docs, fix: timelineRef.fix, ...(timelineRef.detail ? { detail: timelineRef.detail } : {}) });
+  const largePageRef = isTerminal(row) && (reason === 'page_shrink_refused' || reason === 'revision_required') ? storedLargePageRefusal(row) : undefined;
+  if (largePageRef) Object.assign(error, { suggestion: largePageRef.suggestion, detail: largePageRef.detail, fix: largePageRef.fix });
   // GST-2462 (D2): a page whose file left git can still be narrowed: name the page rule, not only the ghost-page repair (which deletes it).
   if (isTerminal(row) && reason === 'source_changed' && (row.error_detail as { origin?: unknown } | null | undefined)?.origin === 'canonical_file_missing') error.suggestion = `${error.suggestion} The page's file is gone, so a visibility edit cannot publish; to narrow who reads it without restoring the file, add a page rule on the brain host: gbrain access rule add --slug ${row.slug} --readers <member> --source ${row.source_id} (it previews; --yes applies, and removing the rule undoes it). See docs/guides/write-refusals.md#canonical_file_missing.`;
   // #6317 (B1b): a waiter-only process names the owner that publishes for it, so the caller is told who holds the write instead of polling blind.

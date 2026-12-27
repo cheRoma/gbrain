@@ -27,6 +27,7 @@ import type { BrainEngine } from '../src/core/engine.ts';
 import { PGLiteEngine } from '../src/core/pglite-engine.ts';
 import { ALL_PHASES, runCycle, type CycleOpts, type CyclePhase, type PhaseResult } from '../src/core/cycle.ts';
 import { MANAGED_PHASE_TABLE } from '../src/core/cycle/phase-table.ts';
+import { performSync } from '../src/commands/sync.ts';
 import { runPhaseGradeTakes } from '../src/core/cycle/grade-takes.ts';
 import { runChronicleBackfill } from '../src/core/chronicle/backfill.ts';
 import { LINK_EXTRACTOR_VERSION_TS } from '../src/core/link-extraction.ts';
@@ -34,6 +35,7 @@ import { claimWorktree } from '../src/core/persistence/ownership.ts';
 import { submitPageMutation } from '../src/core/persistence/page-mutations.ts';
 import { claimPersistenceEffect } from '../src/core/persistence/effect-journal.ts';
 import { dispatchFactsBackstopEffect } from '../src/core/persistence/effect-facts.ts';
+import { __resetFactsDrainNoticesForTests } from '../src/core/facts/drain.ts';
 import { localHostId } from '../src/core/persistence/identity.ts';
 import { disposePersistenceConsumer } from '../src/core/persistence/service.ts';
 import type { ChatOpts, ChatResult } from '../src/core/ai/gateway.ts';
@@ -69,7 +71,7 @@ beforeAll(async () => {
 }, 120_000);
 afterAll(async () => {
   for (const engine of engines) { await disposePersistenceConsumer(engine); await engine.disconnect(); }
-  await closePostgres?.(); __setEmbedTransportForTests(null); __setChatTransportForTests(null); resetGateway();
+  await closePostgres?.(); __setEmbedTransportForTests(null); __setChatTransportForTests(null); __resetFactsDrainNoticesForTests(); resetGateway();
   rmSync(dataDir, { recursive: true, force: true });
   console.log(`[phase-matrix] ${backends.join('+')} timings (ms):\n${timings.join('\n')}\n[phase-matrix] total ${Date.now() - matrixStart} ms`);
   expect(Date.now() - matrixStart).toBeLessThan(300_000);
@@ -116,8 +118,16 @@ async function seedFacts(engine: BrainEngine, sourceId: string, slug: string) {
 
 const MATRIX: Record<CyclePhase, Entry> = {
   lint: {
-    seed: async ({ engine, sourceId }) => put(engine, sourceId, 'notes/lint-example', page('note', 'Lint example', 'Of course. Here is a detailed brain page.\n\n# Lint example\n\nBody.')),
-    // #5180: the seeded page has a fixable issue (an LLM preamble; #5433 took the capture-timestamp promotion out);
+    seed: async ({ engine, sourceId, root }) => {
+      git(root, 'init', '-q');
+      mkdirSync(join(root, 'notes'));
+      writeFileSync(join(root, 'notes/lint-example.md'), `\`\`\`markdown\n${page('note', 'Lint example', '# Lint example\n\nBody.\n')}\`\`\`\n`);
+      git(root, 'add', '.');
+      git(root, '-c', 'user.name=Example', '-c', 'user.email=example@example.invalid', 'commit', '-qm', 'notes');
+      await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+      await performSync(engine, { repoPath: root, sourceId, noPull: true, noEmbed: true });
+    },
+    // #5180: the seeded page has the one issue an unattended run repairs (#13987), a wrapper fence around the whole page;
     // the repair is admitted and committed by the coordinator, never written to the worktree by lint itself.
     assert: async ({ engine, sourceId, result }) => {
       expect(await committed(engine, sourceId, 'notes/lint-example')).not.toHaveLength(0);
@@ -574,6 +584,7 @@ async function runPhase(engine: BrainEngine, phase: CyclePhase, entry: Entry, ch
     });
   } finally {
     __setChatTransportForTests(null);
+    __resetFactsDrainNoticesForTests();
     await disposePersistenceConsumer(engine);
     await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
     for (const key of Object.keys(entry.config ?? {})) await engine.executeRaw('DELETE FROM config WHERE key=$1', [key]);

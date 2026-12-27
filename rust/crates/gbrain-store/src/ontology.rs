@@ -138,10 +138,14 @@ impl OntologyQuery {
         read: &dyn KvRead,
         r: &FactRecord,
         owner_only: &mut OwnerOnlyCache,
+        withdrawals: &mut crate::trust::withdrawals::LedgerCache,
     ) -> Result<bool> {
         // SQL binds the floor as the column's REAL type, so compare at f32: a stored 0.7 is
         // 0.699999988 and still meets a floor of 0.7.
-        #[allow(clippy::cast_possible_truncation)]
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "SQL binds the floor as the REAL column type, so it is compared at f32"
+        )]
         let floor = self.min_confidence as f32;
         if r.confidence < floor || floor.is_nan() {
             return Ok(false);
@@ -162,7 +166,9 @@ impl OntologyQuery {
             return Ok(false);
         }
         Ok(!hidden_by_deleted_page(read, r)?
+            && !crate::facts::hidden_by_quarantine(read, r)?
             && !fact_hidden_by_rederive(read, r)?
+            && !crate::facts::hidden_by_withdrawal(read, r, withdrawals)?
             && !hidden_by_policy(read, r, &self.exclude_private, owner_only)?)
     }
 }
@@ -406,6 +412,7 @@ impl Store {
         let read = self.read()?;
         let mut best: BTreeMap<String, FactRecord> = BTreeMap::new();
         let mut owner_only = OwnerOnlyCache::default();
+        let mut withdrawals = crate::trust::withdrawals::LedgerCache::default();
         for r in q.rows(&*read, true)? {
             let Some(dimension) = r.dimension.clone() else {
                 continue;
@@ -414,7 +421,7 @@ impl Store {
                 || r.valid_from_us > asof
                 || r.valid_until_us.is_some_and(|until| until <= asof)
                 || !(q.include_quarantined || status_active(&r))
-                || !q.admits(&*read, &r, &mut owner_only)?
+                || !q.admits(&*read, &r, &mut owner_only, &mut withdrawals)?
             {
                 continue;
             }
@@ -449,9 +456,11 @@ impl Store {
         q.check("discoverOntologyDimensions")?;
         let read = self.read()?;
         let mut groups: BTreeMap<String, Vec<FactRecord>> = BTreeMap::new();
+        let mut withdrawals = crate::trust::withdrawals::LedgerCache::default();
         for r in q.rows(&*read, false)? {
             if slot_row(&r)
                 && !fact_hidden_by_rederive(&*read, &r)?
+                && !crate::facts::hidden_by_withdrawal(&*read, &r, &mut withdrawals)?
                 && let Some(dimension) = r.dimension.clone()
             {
                 groups.entry(dimension).or_default().push(r);
@@ -481,11 +490,12 @@ impl Store {
         let read = self.read()?;
         let mut groups: BTreeMap<(bool, String, String), Vec<FactRecord>> = BTreeMap::new();
         let mut owner_only = OwnerOnlyCache::default();
+        let mut withdrawals = crate::trust::withdrawals::LedgerCache::default();
         for r in q.rows(&*read, false)? {
             if !slot_row(&r)
                 || r.valid_until_us.is_some()
                 || !status_active(&r)
-                || !q.admits(&*read, &r, &mut owner_only)?
+                || !q.admits(&*read, &r, &mut owner_only, &mut withdrawals)?
             {
                 continue;
             }

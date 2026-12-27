@@ -64,7 +64,11 @@ gbrain jobs supervisor --concurrency 4 --max-rss 4096
 
 An agent seeing exit=2 can safely treat it as "one is already running";
 exit=4 as "restart me — the DB lock refresh failed"; exit=1 should page
-a human.
+a human. The supervisor pairs its PID file with a sibling kernel lock file
+(`<pidfile>.lock`) and verifies live process identity before holding or
+signaling it, so stale PID files left after a crash or reboot are cleared
+automatically even if the OS recycled that PID to another process, and
+`gbrain jobs supervisor stop` refuses to signal an unrelated process.
 
 A local configuration fault does not produce a supervisor exit code. When
 the worker finds that its installation or selected job child cannot run jobs
@@ -350,8 +354,8 @@ env UI or CLI.
 
 For short deterministic scripts on a fixed schedule where you don't need
 a persistent worker between runs. Each cron run brings its own temporary
-worker. `--follow` starts one on the queue and blocks until the
-just-submitted job reaches a terminal state (`completed` / `failed` /
+worker. `--follow` starts one for the just-submitted job (it leaves other
+waiting jobs alone) and blocks until that job reaches a terminal state (`completed` / `failed` /
 `dead` / `cancelled`). 2-3 s startup overhead per job; negligible vs job
 duration for scheduled work.
 
@@ -365,8 +369,7 @@ GBRAIN_ALLOW_SHELL_JOBS=1 gbrain jobs submit shell \
 
 Replace `gbrain embed --stale` with whichever gbrain subcommand you're
 scheduling (`sync`, `extract`, `orphans`, `doctor`, `check-backlinks`,
-`lint`, `autopilot`). For strict single-job semantics on shared queues,
-use a dedicated queue name like `nightly-enrich` above.
+`lint`, `autopilot`).
 
 ## Upgrading from an older deployment
 

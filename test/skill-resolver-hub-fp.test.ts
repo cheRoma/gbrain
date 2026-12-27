@@ -19,7 +19,6 @@ import { join } from 'node:path';
 import { buildSkillIndex, catalogStatus, openCatalog, resolveSkills, ResolverError } from '../src/core/skills/resolver/index.ts';
 import { parseReferenceDoc } from '../src/core/skills/resolver/frontmatter.ts';
 import { encodeIndex, IndexReader, RANKER_VERSION, splitRoutingPhrases } from '../src/core/skills/resolver/index-format.ts';
-import { rankIndex } from '../src/core/skills/resolver/rank.ts';
 import { catalogFile } from '../src/core/skills/resolver/paths.ts';
 import { readDeclaredJobs } from '../src/core/skills/resolver/declared-jobs.ts';
 
@@ -687,19 +686,17 @@ describe('giant-hub trigger-hoisting FP suppression (GST-4711)', () => {
       { id: 'photo-album', name: 'photo-album', description: 'Organize photo library and image screenshot gallery', triggers: ['find photo image screenshot'], routing: [], body: '' },
       ...pad,
     ], 'T');
-    const binPath = join(scratchDir, 'dedupe.bin');
-    writeFileSync(binPath, bytes);
-    const ix = IndexReader.open(binPath);
-    try {
-      const r = rankIndex(ix, 'photo');
-      const top = r.ranked[0]!;
-      expect(ix.meta(top.doc).id).toBe('photo-album');
-      const mf = r.matchedFields(top.doc);
-      expect(mf.fields.triggers).toEqual(['photo']);
-      expect(mf.fields.description).toEqual(['photo']);
-    } finally {
-      ix.close();
-    }
+    const dedupeHome = join(scratchDir, 'home');
+    const dedupeJson = join(scratchDir, 'dedupe.json');
+    writeFileSync(dedupeJson, JSON.stringify([
+      { id: 'photo-album', name: 'photo-album', description: 'Organize photo library and image screenshot gallery', triggers: ['find photo image screenshot'], body: '' },
+      ...pad,
+    ]));
+    await buildSkillIndex({ catalog: 'dedupe', fromJson: dedupeJson }, { home: dedupeHome });
+    const r = await resolveSkills({ message: 'photo', top_gate: 0 }, { home: dedupeHome, catalogs: ['dedupe'], explainTarget: 'photo-album' });
+    expect(r.output.suggestions[0]?.id).toBe('photo-album');
+    expect(r.explain?.fields.triggers).toEqual(['photo']);
+    expect(r.explain?.fields.description).toEqual(['photo']);
 
     // 3. Corrupt v3 binary with out-of-range phraseDoc throws skill_index_incompatible on open
     const bad = Buffer.from(bytes);
@@ -1001,8 +998,8 @@ describe('giant-hub trigger-hoisting FP suppression (GST-4711)', () => {
     expect(() => IndexReader.open(badRefPath)).toThrow(/skill_index_incompatible|damaged/i);
   });
 
-  test('F1 regressions: ordinary leaf single-keyword recall (M<=16), trigger-only ref description isolation, and wrapped unbulleted When-to-use prose', async () => {
-    // 1. Ordinary leaf skills (M<=16) preserve single-keyword recall >= default top_gate (0.6)
+  test('F1 regressions: ordinary leaf two-word recall and lone-word silence (M<=16), trigger-only ref description isolation, and wrapped unbulleted When-to-use prose', async () => {
+    // 1. Ordinary leaf skills (M<=16) match on two trigger words; one trigger word alone suggests nothing
     const home = tmp('skres-f1-leaf-home-');
     const root = tmp('skres-f1-leaf-dir-');
     mkdirSync(join(root, 'weather-check'), { recursive: true });
@@ -1052,14 +1049,19 @@ describe('giant-hub trigger-hoisting FP suppression (GST-4711)', () => {
     }
     await buildSkillIndex({ catalog: 'f1leaf', dirs: [root], harness: 'openclaw' }, { home });
     for (const [query, expected] of [
-      ['rain?', 'weather-check'],
-      ['need an umbrella', 'weather-check'],
-      ['temperature', 'weather-check'],
-      ['kubernetes', 'cluster-ops'],
+      ['going to rain?', 'weather-check'],
+      ['need an umbrella today', 'weather-check'],
+      ['temperature outside', 'weather-check'],
+      ['drain kubernetes', 'cluster-ops'],
     ] as const) {
       const res = await resolveSkills({ message: query, harness: 'openclaw', top_k: 3, min_match_strength: 'description' }, { home, catalogs: ['f1leaf'] });
       expect(res.output.suggestions[0]?.id).toBe(expected);
       expect(res.output.block_reason).toBeNull();
+    }
+
+    for (const query of ['rain?', 'need an umbrella', 'temperature', 'kubernetes']) {
+      const res = await resolveSkills({ message: query, harness: 'openclaw', top_k: 3, min_match_strength: 'description' }, { home, catalogs: ['f1leaf'] });
+      expect(res.output.suggestions).toEqual([]);
     }
 
     // 2. Trigger-only reference doc has empty description/body (never duplicates bullet #1 into description)

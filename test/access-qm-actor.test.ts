@@ -527,6 +527,7 @@ for (const kind of testBackends()) {
         ['log_action', { verb: 'buy', summary: 'x', currency: 'USD', spent: 1, estimated: true }], ['policy_reserve', { verb: 'buy', amount: 1, currency: 'USD', request_id: 'r1' }],
         // GST-3827 C2: a correction writes a standing rule and changes a fact for the owner.
         ['correct', { rule: 'Alice Example prefers short replies.' }],
+        ['save_scoped_correction', { correction: 'Alice Example prefers short replies.' }],
       ];
       expect(new Set(deferredCalls.map(([op]) => op))).toEqual(new Set(ACTOR_DEFERRED_OPS));
       for (const [op, params] of deferredCalls) {
@@ -582,7 +583,14 @@ describe('serverInfo.description (GST-359 item 6)', () => {
     expect(MCP_SERVER_DESCRIPTION.length).toBeLessThanOrEqual(120);
     expect(MCP_SERVER_DESCRIPTION).toContain('gbrain');
     expect(MCP_SERVER_DESCRIPTION).toContain('remember');
-    // GST-4959: updated the entity brief clause in GBRAIN_MCP_INSTRUCTIONS to note include_meta for referenced_by.
-    expect(createHash('sha256').update(GBRAIN_MCP_INSTRUCTIONS).digest('hex')).toBe('f0ae78a12bcd55922d1d5e513352524b5d761a6beb50472073805bed29716b43');
+    // GST-6435 (GBEV-267 P0): added Clause 5 simple-lookup stop rule to GBRAIN_MCP_INSTRUCTIONS.
+    // #11606: the put_page writing clause now asks for request_id and wait_ms on every save.
+    expect(createHash('sha256').update(GBRAIN_MCP_INSTRUCTIONS).digest('hex')).toBe('3be19c4d1821c3fb26a535be3816152413b5796fb42fef804da8b707d7ef8dbf');
   });
 });
+
+
+// The attested record's native-store flag tests were removed with the flag
+// itself: native-vs-seeded is a property of the store that executes the read (storeNativeCached in
+// private-provenance.ts), never of the caller record, so there is no record field left to test. The
+// store-side refusal is pinned in test/engine-parity/snapshot-record-privacy.test.ts (the seeded-copy case).

@@ -42,6 +42,7 @@ const REVIEWED: Record<string, { count: number; why: string }> = {
   'src/core/google/google-source.ts': { count: 1, why: 'Google connector source' },
   'src/core/google/sweep-shared.ts': { count: 1, why: 'Google connector sweep' },
   'src/core/persistence/source-lifecycle.ts': { count: 1, why: 'managed remove/purge retire batches (#7702/#8905): the whole source is being removed under its topology locks, and the final transaction deletes its row and bindings, ending the incarnation every deletion marker (op_checkpoints, keyed on source, incarnation and origin, with no cascade) is scoped to; the single-transaction cascade these batches split wrote no markers either, and a page an interrupted run left behind is re-imported at worst until the rerun finishes the removal' },
+  'src/core/engine-sql/topology-store.ts': { count: 1, why: 'the source-lifecycle topology store removes a whole retiring source under its topology locks, then scrubs captured page images; as with source-lifecycle.ts, this ends the incarnation rather than deleting one origin that must receive an origin-deleted marker' },
   'src/core/connectors/api-source.ts': { count: 1, why: 'Fireflies/Slack connector source, unmanaged only; a managed source deletes through ManagedConnectorSync' },
 };
 
@@ -73,5 +74,16 @@ test('the deleters a managed Git source reaches write the deletion marker right 
     expect(hits).toHaveLength(count);
     for (const line of hits) expect({ path, line: line + 1, marked: lines.slice(Math.max(0, line - 3), line).some(prior => prior.includes('writeOriginDeletedMarker(')) })
       .toEqual({ path, line: line + 1, marked: true });
+  }
+});
+
+test('#13375: a connector asks to keep its pages before every delete', () => {
+  const found = scan(/\.deletePages\(/g);
+  for (const path of ['src/core/github-source.ts', 'src/core/google/google-source.ts', 'src/core/google/sweep-shared.ts', 'src/core/connectors/api-source.ts']) {
+    const lines = readFileSync(join(ROOT, path), 'utf8').split('\n');
+    const hits = found.get(path) ?? [];
+    expect(hits).not.toEqual([]);
+    for (const line of hits) expect({ path, line: line + 1, asked: lines.slice(Math.max(0, line - 5), line + 1).some(prior => prior.includes('if (!await keepDeletedPages(')) })
+      .toEqual({ path, line: line + 1, asked: true });
   }
 });

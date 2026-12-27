@@ -11,8 +11,9 @@ import type { Action, McpCall } from '../agent-output.ts';
 import { autopilotInstallIdPath, autopilotPaused } from '../autopilot-paths.ts';
 import { chatKeyFix } from '../interop-notices.ts';
 import { evaluateAnswer, newEvidenceSinceWatermark, type EvaluatedSentence } from './freshness.ts';
-import { ANSWER_TOO_LONG_ERROR, MAX_OUTPUT_TOKENS_KEY, answerTooLongCap, chatKeyAvailable, resolveMaxOutputTokens, resolveQuestionModel, type BlockedReason, type RefreshOutcome } from './refresh.ts';
+import { ANSWER_TOO_LONG_ERROR, MAX_OUTPUT_TOKENS_KEY, answerTooLongCap, chatKeyAvailable, isFullRefresh, resolveMaxOutputTokens, resolveQuestionModel, type BlockedReason, type RefreshMode, type RefreshOutcome } from './refresh.ts';
 import { pinId, pinScope, type PinRow } from './store.ts';
+import { STANDING_QUESTIONS_REFRESH_SWITCH, paidStepOff } from '../paid-step-switch.ts';
 import { worldOnlyFacts } from '../search/private-visibility.ts';
 import type { QuestionScope } from './identity.ts';
 
@@ -94,6 +95,13 @@ export function fixFor(pin: PinRow, blocked: BlockedReason | null, freshness: Fr
         user_message: `The pinned question "${pin.question.slice(0, 120)}" needs a paid model call to answer and to keep its answer current. Activate it with: gbrain questions pin --id ${id}`,
         verify: verifyStep(id), requires_exclusive: false,
       };
+    case 'refresh_off':
+      return {
+        argv: ['gbrain', 'config', 'set', STANDING_QUESTIONS_REFRESH_SWITCH, 'true'], consent: ['paid'], actor: 'user',
+        why: `The owner turned off model refreshes of pinned questions (${STANDING_QUESTIONS_REFRESH_SWITCH}), so nothing was sent and the answer keeps its stale flags. Question pages are still kept in line with their pins. Turning it back on is the owner's call.`,
+        user_message: 'Refreshing pinned questions with a model is turned off. Turn it back on? Each refresh is a paid model call.',
+        verify: verifyStep(id), requires_exclusive: false,
+      };
     case 'no_model_key':
       return { ...chatKeyFix(), verify: verifyStep(id) };
     case 'budget_exhausted':
@@ -141,11 +149,14 @@ export async function buildReceipt(engine: BrainEngine, pin: PinRow, view: {
   if (pin.state === 'inactive') blocked = 'awaiting_consent';
   else if (pin.state === 'active' && freshness !== 'refreshing') {
     const needsRefresh = freshness === 'stale' || freshness === 'awaiting_refresh';
-    if (!chatKeyAvailable(await resolveQuestionModel(engine, pin))) blocked = needsRefresh || lastAttemptFailed(pin, 'no_model_key') ? 'no_model_key' : null;
+    const nextMode: RefreshMode = isFullRefresh(pin, evaluation.needsFull) ? 'full' : 'incremental';
+    const hasKey = chatKeyAvailable(await resolveQuestionModel(engine, pin, { mode: nextMode }));
+    if ((needsRefresh || newEvidence || view.refresh?.status === 'blocked') && await paidStepOff(engine, STANDING_QUESTIONS_REFRESH_SWITCH)) blocked = 'refresh_off';
+    else if (!hasKey && (needsRefresh || lastAttemptFailed(pin, 'no_model_key'))) blocked = 'no_model_key';
     else if (lastAttemptFailed(pin, 'budget_exhausted')) blocked = 'budget_exhausted';
     else if (lastAttemptFailed(pin, ANSWER_TOO_LONG_ERROR) && (answerTooLongCap(pin.last_error) ?? 0) >= await resolveMaxOutputTokens(engine)) blocked = 'answer_too_long';
     else if (lastAttemptFailed(pin, 'refresh_failed')) blocked = 'refresh_failed';
-    else if ((needsRefresh || newEvidence) && !(await scheduledRefreshAvailable(engine))) blocked = 'no_worker';
+    else if (hasKey && (needsRefresh || newEvidence) && !(await scheduledRefreshAvailable(engine))) blocked = 'no_worker';
   }
   const id = pinId(pin);
   return {

@@ -306,8 +306,10 @@ pin them once (`gbrain config set models.eval.cross_modal.slot_a
 panel. `gbrain models` shows the panel the probe resolves. The shipped
 defaults are three current frontier models from three providers; they move
 with gbrain releases, so do not copy literal ids into a skill — a slot whose
-default provider has no key here is substituted with the configured chat
-model (#4636) and the receipt records the model that actually judged.
+default provider has no key here is substituted with an available model from
+an unused provider first, then an unused keyed model, and the configured chat
+model as a last resort (#4636), and the receipt records the model that actually
+judged.
 
 **These MUST be frontier models from DIFFERENT providers.** Using a single
 provider's family or budget models defeats the purpose — different families
@@ -328,10 +330,10 @@ Exit code 2; CI wrappers should treat this as "did not run cleanly", not
 
 ```
 CYCLE 1:
-  Eval → scores + top 10 improvements
+  Eval → scores + concrete improvements (if any)
   IF pass: → done, write tests
   ELSE:
-    Apply top 10 improvements to the actual file
+    Apply verified improvements to the actual file
     Log: which improvements applied, what changed
 
 CYCLE 2:

@@ -25,6 +25,8 @@ writes_to:
 when_to_use: "Use when the user asks: \"that's wrong\", \"that's not true\", \"I never said that\", \"where did you get that\", \"you got that wrong\"."
 ---
 
+If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).
+
 # Correction Pipeline
 
 > **Convention:** see [conventions/brain-first.md](../conventions/brain-first.md)
@@ -123,7 +125,7 @@ Is there a wrong fact with high confidence? Note its fact id.
 
 - **BRAIN_ERROR:** Edit the page file in the brain repo. Include
   `[Source: user correction, YYYY-MM-DD]` on the corrected line. Commit, then
-  `gbrain sync` so the DB reflects the fix. (Editing the DB row without the
+  verify with `gbrain get <slug>` (when autopilot is live, or nudge via `gbrain sync trigger --source <id>`) or run `gbrain sync --source <id> --no-pull` without autopilot so the DB reflects the fix. (Editing the DB row without the
   repo file — or vice versa — leaves the two out of agreement until the next
   sync overwrites one of them.)
 - **MEMORY_ERROR:** Edit the memory file. Add a correction note with date.

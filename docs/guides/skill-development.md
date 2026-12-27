@@ -316,17 +316,21 @@ when the kept copy of any file no longer matches. It never runs by itself.
 offers to change, from local records only. This release checks one kind,
 `retire`: a live skill in the folder that per-message skill loading for the
 harness named by `--harness` (`gbrain setup claude-code --skill-loading resolve`,
-or codex) has not surfaced for 30 days, counted from the later of its last surface, the day gbrain started
-recording and its SKILL.md's last change, under its folder or frontmatter name.
+or codex) has not surfaced for 30 days, counted from the later of its last surface, its last verified
+activation, the day gbrain started recording and its SKILL.md's last change, under its folder or frontmatter name.
 A pinned skill, or one only a person invokes (`disable-model-invocation: true`,
 `eligible: false`), never comes up through skill loading, so it is never offered
 (`unobservable` counts them). The loading lane records only skill
 names and the day, in `GBRAIN_HOME/.gbrain/skill-surfaced.json`, never what you
-typed, and the days it watched each harness. Without a harness, with skill
+typed, and the days it watched each harness. The OpenClaw skill-loading plugin
+(code version 18 on) also records skill names it saw an agent actually read in
+a person's turn, by day, in `GBRAIN_HOME/.gbrain/skill-activated.json`, and a
+recently activated skill counts as in use. Without a harness, with skill
 loading off for it (`skill_loading_off`, with the setup command to run), for a
 folder skill loading does not watch (`folder_not_watched`: the harness's own
-skills folder plus `skills.resolver.per_harness.<harness>.dirs`), or with no
-record from it, the retire kind reads `unavailable`. With under 30 days of
+skills folder plus `skills.resolver.per_harness.<harness>.dirs`), with no
+record from it, or with an activation record that cannot be read
+(`activation_record_unreadable`), the retire kind reads `unavailable`. With under 30 days of
 record (`window_not_covered`), or none written in the last 7 days
 (`record_stale`), it reads `partial`. Either way an empty list is not "nothing
 to retire". The
@@ -352,7 +356,7 @@ Single-owner personal brains can sync your personal skills across machines and h
 
 - **Preview:** `gbrain skills share <name|dir> --to <source> [--pack <id>] --dry-run --json` prints outbound files, byte counts, SHA-256 hashes, and the privacy scrub result. If `known_names` is unreachable, or any known person name or secret matches, sharing refuses fail-closed.
 - **Confirm & propose:** Running `gbrain skills share <name|dir> --to <source> [--pack <id>] [--json]` without `--dry-run` or `--yes` exits 3 (`confirmation_required`) with the exact outbound payload. Passing `--yes` writes a non-publishing proposal (`status: proposed`, immutable `inventory_sha256` and `file_hashes`) without touching the live skill catalog.
-- **Publisher review:** `gbrain skills share --list [--source <id>] [--status proposed|pending|published|rejected]`, `--show <proposal_id>`, `--approve <proposal_id> [--expect-hash <sha256>] --yes` (exits 3 `confirmation_required` without `--yes`, re-verifies every stored file hash, and re-runs the live `known_names` and secret scrub before publishing; works on repo-less and git-backed brains without changing `default`), and `--reject <proposal_id> [--reason <text>]`.
+- **Publisher review:** `gbrain skills share --list [--source <id>] [--status proposed|pending|published|rejected]`, `--show <proposal_id>`, `--approve <proposal_id> [--expect-hash <sha256>] --yes` (exits 3 `confirmation_required` without `--yes`, re-verifies every stored file hash, and re-runs the live `known_names` and secret scrub before publishing; works on repo-less and git-backed brains without changing `default`), and `--reject <proposal_id> [--reason <text>]`. Pass only one of `--list`, `--show`, `--approve`, or `--reject` per command; combining or repeating them exits 2 (`invalid_params`) before reading or mutating any proposal.
 
 ### Errors
 

@@ -44,7 +44,7 @@ async function heldCursorHead(tx: BrainEngine, key: string, sourceId: string): P
 export interface WaiverCursor { sourceId: string; incarnation: string; root: string; gitRoot: string; slugMode: 'git-root' | 'source-root';
   binding: { worktree_id: string }; authority: SyncAuthority; runId: string; index: number }
 export interface WaiverEntry { requestId: string; slug: string; pageId: number | null; intent: SyncIntent }
-/** `provenance` (a Markdown import): what the waiver records as the page's import provenance, as its publication would have. */
+/** `provenance` (a Markdown or code import): what the waiver records as the page's import provenance, as its publication would have. */
 export interface NoopWaiver { kind: 'import' | 'delete'; kernel: NoopKernelWaiver[]; provenance?: SyncImportProvenanceBase }
 
 /** `persistence.sync_preparation_ms` (preparation-budget.ts validates it): the budget a managed sync member's preparation gets; default 120 s. */
@@ -346,7 +346,7 @@ function waiverRead(root: string, path: string): Buffer | null | undefined {
 /**
  * #6712: the import provenance a waived import records in its waiver transaction, from the file read there: false when
  * the file no longer has the frozen raw hash (the entry is not waived), null for a waiver that records none (a delete,
- * or an import whose preparation carried no provenance, such as a code file).
+ * or an import whose preparation carried no provenance).
  * #8089: the disk half follows `syncDiskBytes`' rule. The imported bytes are the ones whose hash the provenance records
  * (the frozen content, or for a `published` no-op the working file); the file read here is recorded only when it holds
  * them (up to line endings), else the imported bytes are. When neither is in hand, nothing is recorded.
@@ -392,7 +392,7 @@ export async function unchangedSyncImport(engine: BrainEngine, cursor: WaiverCur
     const budgetMs = await syncPreparationBudgetMs(engine);
     // GBRA-75 wave 9: the screen's bounded reads share one transaction (withBoundedReadSession), each still bounded on the server.
     const prepared = await withBoundedReadSession(engine, session =>
-      raceSyncBudget(prepareManagedSyncMutation(session, row, config, startClaimPhase(Date.now(), undefined, budgetMs), { unsaved: true }), budgetMs, signal));
+      raceSyncBudget(prepareManagedSyncMutation(session, row, config, startClaimPhase(Date.now(), undefined, budgetMs), { unsaved: true }), budgetMs, signal), signal);
     if (prepared.file || prepared.target === 'skill_bundle') return null;
     const file = { root: cursor.root, path: join(cursor.root, intent.path), content: intent.content };
     const inspected = await inspectUnchanged(engine, { prepared: { ...prepared, target: 'page', file }, snapshot, sourcePath: intent.sourcePath, databaseOnly: false,

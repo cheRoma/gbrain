@@ -3,15 +3,17 @@
 ## Outside contributor? Start here
 
 <!--
-Delete this section if you're a maintainer. Which areas are open, and what
-happens after you open this: https://github.com/garrytan/gbrain/blob/master/CONTRIBUTING.md#welcome-prs
+Delete this section if you're a maintainer. Full guide:
+https://github.com/garrytan/gbrain/blob/master/CONTRIBUTING.md#welcome-prs
 -->
 
-- [ ] It's in an open area: documentation, CLI output and error messages, a bug fix with a failing test, an importer, exporter, collector or enrichment adapter, a Docker or deployment recipe, or a localization or Unicode fix.
-- [ ] It changes about 40 lines or fewer, not counting tests. (That's what the 48-hour small-fix target covers. Larger is fine; it takes longer.)
-- [ ] It stays out of the maintainer-only areas: `rust/` and storage engines, auth, access and privacy, schema migrations, `.github/` and release or install scripts, dependencies. If it doesn't, link the issue where we agreed on it: #
-- [ ] It adds no dependency and changes no default, setting or database schema.
-- [ ] Version you saw the problem on (`gbrain version`):
+**How outside PRs work:** Responsiveness is open; the code supply chain is closed. Outside PRs are warmly welcomed as high-signal bug reports, repros, and reference implementations—not direct merges. After our checks, a small fix (at most 50 changed lines of ordinary GBrain source, plus the test) may be used as written: we copy the reviewed lines onto our own branch, name the author (`Contributed by @handle`, `Co-Authored-By:` trailer, and `CHANGELOG.md`), and run our own tests. Larger fixes—and any change touching sign-in and access, release and CI, dependencies, build and package settings, install and update code, scripts, files that instruct agents, generated or binary files, or anything that starts a program, contacts a network, reads keys, or decodes hidden text—are still rebuilt by us on `master` with full credit. Either way, this PR itself is closed, not merged, with a link to the verified commit (reporting `master` landing separately from prerelease, verified release attestation, and `stable` promotion).
+
+Before filing or sending a fix, follow [Reporting and fixing GBrain bugs with a coding agent](https://github.com/garrytan/gbrain/blob/master/docs/guides/reporting-bugs-with-an-agent.md). Also include:
+
+- [ ] Version where you saw the problem (`gbrain version`):
+- [ ] Linked issue (open an issue first for `rust/` and storage engines, auth/access/privacy, schema migrations, `.github/`/release/install, dependencies, or large changes): #
+- [ ] Uses generic placeholders (`alice-example`, `acme-example`, `fund-a`) with no real personal data, secrets, or private names.
 
 ## What
 
@@ -20,27 +22,6 @@ happens after you open this: https://github.com/garrytan/gbrain/blob/master/CONT
 ## Why
 
 <!-- The failure mode this closes. Link the issue. -->
-
-## Discrimination test (required for every fix — #3665)
-
-<!--
-A fix's test is only worth anything if it FAILS without the fix. Fill in the
-one-line result of actually checking that. The helper does it in one command:
-
-    bash scripts/check-test-discriminates.sh <test-file> <source-file> [...]
-
-It reverts the source file(s) to the pre-fix state, runs the test file,
-requires >=1 executed test to FAIL (a crash/missing-file non-zero exit does
-not count — see the script's exit-code contract), restores, and prints the
-line below for you. Tests that pass both ways are worse than no test: they
-inflate reviewer confidence, cost CI time forever, and keep passing after a
-future refactor breaks the behavior.
-
-Delete this section ONLY for pure-docs / pure-refactor PRs with no behavior
-change to pin.
--->
-
-Discrimination test: reverted `<source file(s)>` to `<ref>`, ran `<test file>` → `N pass / M fail`. Restored → all pass.
 
 ## Verification
 

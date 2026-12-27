@@ -346,10 +346,44 @@ function globToRegex(pattern: string): RegExp {
   return new RegExp(regex);
 }
 
+const GLOB_REGEX_CACHE_MAX = 4096;
+const globRegexCache = new Map<string, RegExp>();
+const globRegexKeys: string[] = [];
+let globRegexEvictState = 0x9e3779b9;
+
+function cachedGlobToRegex(pattern: string): RegExp {
+  const cached = globRegexCache.get(pattern);
+  if (cached) return cached;
+  const compiled = globToRegex(pattern);
+  if (globRegexCache.size >= GLOB_REGEX_CACHE_MAX) {
+    globRegexEvictState = (Math.imul(globRegexEvictState, 1664525) + 1013904223) >>> 0;
+    const slot = (globRegexEvictState >>> 20) & (GLOB_REGEX_CACHE_MAX - 1);
+    const evicted = globRegexKeys[slot];
+    if (evicted !== undefined) globRegexCache.delete(evicted);
+    globRegexKeys[slot] = pattern;
+  } else {
+    globRegexKeys.push(pattern);
+  }
+  globRegexCache.set(pattern, compiled);
+  return compiled;
+}
+
 export function matchesAnyGlob(path: string, patterns?: string[]): boolean {
   if (!patterns || patterns.length === 0) return false;
   const normalized = path.replace(/\\/g, '/');
-  return patterns.some((pattern) => globToRegex(pattern).test(normalized));
+  return patterns.some((pattern) => cachedGlobToRegex(pattern).test(normalized));
+}
+
+/**
+ * The globs of a stored `sync.exclude` (commas, lines or a JSON list) and a run's `--exclude`, ready to match against a
+ * path relative to the source root: a leading `/` or `./` means that root, and a folder (`raw/`) means everything in it (#13603).
+ */
+export function excludeGlobs(stored: string | null | undefined, extra: readonly string[] = []): string[] {
+  let listed: unknown;
+  try { listed = JSON.parse(stored ?? ''); } catch { /* not a JSON list */ }
+  const patterns = Array.isArray(listed) && listed.every(p => typeof p === 'string') ? listed as string[] : (stored ?? '').split(/[\n,]/);
+  return [...new Set([...extra, ...patterns].map(p => p.trim().replace(/^(?:\.?\/)+/, '')).filter(Boolean)
+    .map(p => (p.endsWith('/') ? `${p}**` : p)))];
 }
 
 /**

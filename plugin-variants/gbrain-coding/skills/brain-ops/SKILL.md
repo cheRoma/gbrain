@@ -28,6 +28,8 @@ writes_to:
 when_to_use: "Use when the user asks: \"any brain read/write/lookup/citation\"."
 ---
 
+If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).
+
 # Brain Operations — The Ambient Context Layer
 
 Recall relevant context before responding. Save explicit requests with
@@ -91,6 +93,7 @@ fact (CLI: `gbrain remember "<fact>" --entity <slug> --provenance "<who, date>"`
 `recall`, `entity`, `synthesize`, `context_pack` and `delta` read.
 `forget(fact_id)` (alias `id`; `gbrain forget <fact-id>`) withdraws a fact from active memory;
 history, source material and backups may remain, so never promise erasure.
+After a local `forget` or `forget --purge`, check stderr (or `stale_compiled_views` in JSON) for saved `compile-context` files that may still hold the withdrawn claim, and re-run the printed refresh command (or inspect with `gbrain doctor`).
 `put_page` / `add_link` / `add_timeline_entry` stay the page and graph path.
 The user's own sizes, diet, allergies and constraints: `remember` with `facet` and no entity; read them with `context_pack {profile: true}` (`docs/guides/profile.md`).
 "What needs me this week" (bills, renewals, deadlines, invoices, at home and on the user's teams): `at_risk` (`request_tools {"pack":"household"}` on starter, or `gbrain at-risk`); every proposed action needs the user's yes (`docs/guides/household.md`).

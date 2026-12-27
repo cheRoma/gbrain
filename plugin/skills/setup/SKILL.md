@@ -16,6 +16,8 @@ mutating: true
 when_to_use: "Use when the user asks: \"set up gbrain\", \"initialize brain\", \"gbrain setup\", \"install gbrain into this agent workspace\", \"add gbrain to my agent\"."
 ---
 
+If a gbrain tool this skill names is not in your tool list, load it first: `request_tools {"tools":["<name>"]}` (one call takes several names).
+
 # Set up GBrain memory
 
 Give the agent the user already has a reliable memory. Preserve its identity,
@@ -117,7 +119,7 @@ authenticated admin API using `gbrain mcp grant` and a private
 server must use its existing engine; do not open the live database in a second
 process. A URL or ordinary OAuth token is not administration authority.
 
-Privately transfer the handoff to the intended harness, then install there:
+Transfer privately and install (`--headers-helper` keeps tokens out of config):
 
 ```bash
 gbrain connect https://brain.example.com/mcp --harness codex \

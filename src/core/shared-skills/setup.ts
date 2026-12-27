@@ -8,18 +8,63 @@ import { claimWorktree, getWorktreeBinding, readPersistenceBrain } from '../pers
 import { unboundBindCommand } from '../persistence/unbound-source.ts';
 import { activateSharedSkillPersistence } from '../persistence/skill-activation.ts';
 import { checkedContentRoot, existingAncestor, resolvedPath } from './setup-files.ts';
+import { sameRootIdentity, serializeFilesystemId, type RootFilesystemIdentity } from './receipt-root.ts';
 import { DEFAULT_SHARED_PACK_ID, packagedSharedSkillPolicy, packagedSharedSkills } from './setup-bundle.ts';
 import { publicationEnabled, setSharedSkillPolicy } from './policy.ts';
 import type { BrainEngine } from '../engine.ts';
 import { assertPackagedSkillSource, sharedSkillSourcePolicy } from './setup-source-policy.ts';
+import { SOURCE_CONFIG_OBJECT_SQL } from '../source-config-sql.ts';
 import { gitChildEnv } from '../git-env.ts';
+import { resolveSourceId } from '../source-resolver.ts';
+import { readNothingSaved } from '../engine-sql/content-setup.ts';
+import { GRADUATION_INVENTORY } from '../persistence/graduation-inventory.ts';
 import { initializeLocalPersistence, requestPrincipalForContext } from '../persistence/page-mutations.ts';
 import { waitForWrite } from '../persistence/service.ts';
 import { isTerminal, type WriteRequest } from '../persistence/model.ts';
 
-export async function isNewContentDatabase(engine: BrainEngine): Promise<boolean> {
-  const [row] = await engine.executeRaw<{ fresh: boolean }>("SELECT to_regclass('public.pages') IS NULL AND to_regclass('public.config') IS NULL AND to_regclass('public.persistence_brain') IS NULL AS fresh");
-  return row?.fresh === true;
+/** Seeded by the schema, or asked for by name in readNothingSaved. */
+const SEEDED_TABLES = new Set(['config', 'sources', 'persistence_brain', 'shared_skill_state', 'persistence_local_writers']);
+
+/**
+ * True for a database without a schema, and for one whose first `gbrain init` was stopped or refused before content setup
+ * while nothing was saved in it (#13995), so that this init finishes the first one. On such a brain a chosen root that
+ * already holds files is refused here, before init creates or changes anything.
+ */
+export async function isNewContentDatabase(engine: Pick<BrainEngine, 'kind' | 'readFreshContentDatabase' | 'executeRaw'>, root?: string): Promise<boolean> {
+  const fresh = await engine.readFreshContentDatabase() || (engine.kind !== 'rust' && await firstSetupNeverFinished(engine));
+  if (fresh && root && existsSync(root)) refuseFilledRoot(resolve(root));
+  return fresh;
+}
+
+async function firstSetupNeverFinished(engine: Pick<BrainEngine, 'executeRaw'>): Promise<boolean> {
+  const tables = GRADUATION_INVENTORY.entries.filter(entry => entry.kind === 'table' && entry.lossKind !== 'operational' && !SEEDED_TABLES.has(entry.relation)).map(entry => entry.relation);
+  return readNothingSaved((sql, params) => engine.executeRaw(sql, params), tables);
+}
+
+/**
+ * The source whose content `gbrain init` sets up. A new brain has only `default`, so a .gbrain-source file or
+ * GBRAIN_SOURCE for another brain does not apply to it (#13857), also while its first setup is being resumed.
+ */
+export async function contentSetupSourceId(engine: BrainEngine, fresh: boolean): Promise<string> {
+  if (fresh) return 'default';
+  try { return await resolveSourceId(engine, undefined); } catch (error) {
+    const source = await engine.readContentSetupSource('default');
+    const saved = source && await engine.getConfig(contentSetupKey('default', source.incarnation));
+    if (saved && saved.includes('"fresh_root_activation":true') && !saved.includes('"stage":"complete"')) return 'default';
+    throw error;
+  }
+}
+
+/** Said on every init of a brain that is not new and never got managed writes, for example because its first init was stopped (#13995). */
+function managedWritesOff(brain: { enabled: boolean }): string[] {
+  return brain.enabled ? [] : ["Managed writes are off on this brain, so an agent may not be able to save pages. To turn them on, ask the user, stop every other process that uses this brain, then run gbrain sources writer status --json, note admin_state, and run "
+    + 'gbrain sources writer activate --confirm-quiesced --admin-intent writer_activate --expected-state <admin_state>. If it names a source without an owner, follow its instructions for that source first.'];
+}
+
+function refuseFilledRoot(root: string): void {
+  if (!statSync(root).isDirectory() || readdirSync(root).length === 0) return;
+  throw opError('local_conflict', 'The requested root contains unowned files; register an existing source explicitly instead.',
+    `${root} already has files. Pass --content-root a new or empty directory. To use the files there, run gbrain init without --content-root, then register that directory as a source with gbrain sources add.`);
 }
 
 export interface SharedContentOptions {
@@ -43,7 +88,7 @@ export interface SharedContentReceipt {
   stage: 'root' | 'owner' | 'pack' | 'complete';
   pending_actions: string[];
   owned_root: boolean;
-  root_identity?: { device: number; inode: number };
+  root_identity?: RootFilesystemIdentity;
   fresh_root_activation?: boolean;
 }
 
@@ -80,8 +125,7 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
   }
   const sourceId = options.sourceId ?? ctx.sourceId;
   const brain = await readPersistenceBrain(ctx.engine);
-  const [source] = await ctx.engine.executeRaw<{ id: string; incarnation: string; local_path: string | null }>(
-    'SELECT id,incarnation,local_path FROM sources WHERE id=$1 AND NOT archived', [sourceId]);
+  const source = await ctx.engine.readContentSetupSource(sourceId);
   if (!source) {
     throw opError('source_changed', 'Content setup requires an active selected source.',
       `Source ${sourceId} is archived or not registered. Check the registered sources, then run gbrain init again for an active one.`,
@@ -116,6 +160,8 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
         `The content setup checkpoint for source ${sourceId} (config key ${key}) belongs to another brain or source incarnation. Show it to the user and ask how to proceed before changing it.`, checkpointFix);
     }
   }
+  // Left by an init that took this brain for an existing one (readNothingSaved): it owns nothing, so it holds a new brain to nothing.
+  if (options.fresh && prior && !prior.owned_root && prior.stage === 'root' && prior.repository_kind === 'content_directory') prior = null;
   const existingRoot = source.local_path || (sourceId === 'default' ? await ctx.engine.getConfig('sync.repo_path') : null);
   if (options.root && existingRoot && resolve(options.root) !== resolve(existingRoot)) {
     throw opError('local_conflict', 'The selected source already has a different content root; use an explicit source rebind.',
@@ -169,17 +215,16 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
     throw opError('local_conflict', 'The registered content root is missing; restore it rather than creating a replacement.',
       `Source ${sourceId}'s registered root ${root} does not exist. Restore it (for example from its Git remote or backup), then run gbrain init again.`);
   }
-  if (!existingRoot && existed && !prior?.root && readdirSync(root).length > 0) {
-    throw opError('local_conflict', 'The requested root contains unowned files; register an existing source explicitly instead.',
-      `${root} already has files. Pass --content-root a new or empty directory, or register that directory as a source with gbrain sources add.`);
-  }
-  if (prior?.owned_root && existed) {
-    const stat = statSync(root);
-    if (prior.root_identity ? prior.root_identity.device !== stat.dev || prior.root_identity.inode !== stat.ino : readdirSync(root).length > 0) {
+  if (!existingRoot && existed && !prior?.root) refuseFilledRoot(root);
+  // A finished setup writes nothing here, and page writes check the folder themselves; the device number can change by itself (#14148).
+  if (prior?.owned_root && existed && prior.stage !== 'complete') {
+    const stat = statSync(root, { bigint: true });
+    const currentIdentity: RootFilesystemIdentity = { device: serializeFilesystemId(stat.dev), inode: serializeFilesystemId(stat.ino) };
+    if (prior.root_identity ? !sameRootIdentity(prior.root_identity, currentIdentity) : readdirSync(root).length > 0) {
       throw opError('local_conflict', 'The owned root changed or gained unverified files after setup was interrupted.',
         `${root} was replaced or gained files after content setup was interrupted, so setup stopped. Ask the user whether those files belong there before resuming gbrain init.`);
     }
-    receipt.root_identity = { device: stat.dev, inode: stat.ino };
+    receipt.root_identity = currentIdentity;
   }
   if (options.dryRun) {
     receipt.status = 'planned';
@@ -191,7 +236,7 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
   await saveContentReceipt(ctx, receipt);
   if (!existed) {
     if (!receipt.owned_root) {
-      receipt.pending_actions = ['Authorize a new owned content root or register an existing source before setup.'];
+      receipt.pending_actions = [...managedWritesOff(brain), 'No content folder was created, because this brain is not new.', 'To use a folder of notes, register it with gbrain sources add <id> --path <folder>.'];
       await saveContentReceipt(ctx, receipt);
       return receipt;
     }
@@ -199,8 +244,8 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
     mkdirSync(root, { mode: 0o700 });
   }
   if (receipt.owned_root) {
-    const stat = statSync(root);
-    receipt.root_identity = { device: stat.dev, inode: stat.ino };
+    const stat = statSync(root, { bigint: true });
+    receipt.root_identity = { device: serializeFilesystemId(stat.dev), inode: serializeFilesystemId(stat.ino) };
     await saveContentReceipt(ctx, receipt);
   }
   if (options.git === 'init' && receipt.repository_kind !== 'git') {
@@ -214,11 +259,11 @@ export async function setupSharedBrainContent(ctx: OperationContext, options: Sh
     await refuseEnclosingWorktree(ctx, receipt, prior, root);
   }
   if (receipt.repository_kind === 'content_directory' && !receipt.pending_actions.length) receipt.pending_actions.push('Optional: initialize Git explicitly; configure an off-host backup separately.');
-  if (!existingRoot) await ctx.engine.executeRaw('UPDATE sources SET local_path=$1 WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL', [root, sourceId, source.incarnation]);
+  if (!existingRoot) await ctx.engine.executeRaw(`UPDATE sources SET local_path=$1, config=${SOURCE_CONFIG_OBJECT_SQL} - ARRAY['managed_clone', 'url_clone']::text[] WHERE id=$2 AND incarnation=$3::uuid AND local_path IS NULL`, [root, sourceId, source.incarnation]);
   receipt.stage = 'owner';
   await saveContentReceipt(ctx, receipt);
   if (!receipt.owned_root) {
-    receipt.pending_actions.push('Preserve existing files. Run the staged shared-skills migration to review ownership, publication policy and source-local skills.');
+    receipt.pending_actions.push(...managedWritesOff(brain), 'Preserve existing files. Run the staged shared-skills migration to review ownership, publication policy and source-local skills.');
     await saveContentReceipt(ctx, receipt);
     return receipt;
   }
@@ -258,7 +303,7 @@ export async function installPackagedSharedSkills(ctx: OperationContext, sourceI
   await initializeLocalPersistence(ctx);
   const principal = await requestPrincipalForContext(ctx);
   const [open] = await ctx.engine.executeRaw<WriteRequest>(`SELECT r.* FROM persistence_requests r JOIN sources s ON s.id=r.source_id AND s.incarnation=r.source_incarnation
-    WHERE r.operation='put_skill' AND r.source_id=$1 AND r.principal_kind=$2 AND r.principal_id=$3 AND r.intent->>'pack_id'=$4
+    WHERE r.operation IN ('put_skill','put_skill_git') AND r.source_id=$1 AND r.principal_kind=$2 AND r.principal_id=$3 AND r.intent->>'pack_id'=$4
       AND r.authority ? 'skillAdoptionPreconditions' AND r.state IN ('queued','deferred','running','recovering','committed') ORDER BY r.sequence DESC LIMIT 1`,
     [sourceId, principal.kind, principal.id, DEFAULT_SHARED_PACK_ID]);
   const resumed = open ? await waitForWrite(ctx.engine, open, ctx.config, ctx.writeWaitMs) : null;

@@ -15,6 +15,7 @@ export { checkProjectionReadiness } from './doctor/checks/projection-readiness.t
 // original name so existing importers (tests, scripts/live-brain-first-check.ts,
 // the run_doctor op's dynamic import of doctorReportRemote) keep working
 // unchanged.
+import { boundedOkAsUnknown } from './doctor/bounded-unknown.ts';
 import { explicitlyRequestedChecks, printDoctorCheckLines } from './doctor/render-human.ts';
 import { multiSourceDriftAdvice, multiSourceDriftGitRootSkipNote } from './doctor/schema-pack-checks.ts';
 import { bootstrapDoctorChecks } from './doctor/bootstrap-checks.ts';
@@ -296,7 +297,7 @@ export function computeDoctorReport(
   checks: Check[],
   extras?: { engine?: EngineKind; db_url_source?: DbUrlSource | null; render?: RenderContext; run?: DoctorRunSummary; alertRan?: ReadonlySet<string>; priority?: DoctorPriority },
 ): DoctorReport {
-  const tagged = finalizeCheckFixes(checks, extras?.render).map((c) =>
+  const tagged = finalizeCheckFixes(checks.map(boundedOkAsUnknown), extras?.render).map((c) =>
     c.category ? c : { ...c, category: categorizeCheck(c.name) },
   ).map((c) => (c.priority ? c : { ...c, priority: reportedPriority(c) }));
   const capped_by = tagged.some((c) => c.name === 'embeddings' && c.readiness_state === 'disabled_by_choice') ? ['embeddings_disabled'] : [];
@@ -394,8 +395,8 @@ const _resolveSyncFreshnessHours = resolveHoursEnv;
  * v0.39 narrow-seam extract (audit-driven). The 10 `process.exit` sites
  * in this file all live in CLI wrappers (`runDoctor`, `runLocksCheck`,
  * the remediation subcommands). Behavioral tests drive `buildChecks`
- * directly via PGLite; the wrapper-level subprocess smoke in
- * `test/doctor-cli-smoke.test.ts` covers the render + exit paths that
+ * directly via PGLite; the wrapper-level subprocess goldens in
+ * `test/doctor-json-golden.test.ts` cover the render + exit paths that
  * a unit test can't reach in-process.
  *
  * Refactor wave 1 (W4 doctor): the checks themselves are the ordered
@@ -520,7 +521,7 @@ export async function buildChecks(
  * v0.39 narrow-seam extract — buildChecks is the unit-testable seam, this
  * wrapper is the wallclock + exit-code concerned function. See
  * test/doctor-behavioral.test.ts for the in-process seam coverage and
- * test/doctor-cli-smoke.test.ts for the subprocess wrapper coverage.
+ * test/doctor-json-golden.test.ts for the subprocess wrapper coverage.
  */
 
 export async function runDoctor(
@@ -543,7 +544,6 @@ export async function runDoctor(
     return;
   }
 
-  if (args.includes('--probe') && !(await (await import('./doctor/probe-consent.ts')).authorizeProviderProbe(engine, args, jsonOutput))) return;
   const checks = await buildChecks(engine, args, dbSource, connectError, deadline, { lastKnown: 'cli' });
   const run = doctorRunSummary(args, deadline);
   const extras = { engine: engine?.kind, db_url_source: dbSource ?? null, run, alertRan: alertRanChecks(checks, parseDoctorTier(args), parseOnlyChecks(args), parseDoctorPriority(args)), priority: parseDoctorPriority(args) };

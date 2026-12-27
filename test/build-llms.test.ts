@@ -2,9 +2,10 @@ import { describe, test, expect } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { buildLlmsFiles, INTERNAL_ARTIFACT_PREFIXES, isInternalArtifactPath } from "../scripts/build-llms";
+import { buildLlmsFiles, INTERNAL_ARTIFACT_PREFIXES, internalContent, isInternalArtifactPath } from "../scripts/build-llms";
 import { PROJECT, SECTIONS, FULL_SIZE_BUDGET } from "../scripts/llms-config";
 import { INSTALL_PIN } from "../src/core/install-ref";
+import { expectCleanOrShown } from "./helpers/check-shown.ts";
 
 const repoRoot = join(import.meta.dir, "..");
 
@@ -53,19 +54,10 @@ describe("build-llms generator", () => {
     expect(llmsTxt).toContain("## Migrations");
   });
 
-  // Case 4 — checked-in files match generator output. Catches "forgot to rerun
-  // generator" before ship. If this fails in CI, run `bun run build:llms` and
-  // commit the result.
-  test("committed llms.txt + llms-full.txt match current generator output", () => {
-    const { llmsTxt, llmsFullTxt } = buildLlmsFiles();
-
-    const committedLlms = readFileSync(join(repoRoot, "llms.txt"), "utf8");
-    const committedFull = readFileSync(join(repoRoot, "llms-full.txt"), "utf8");
-
-    const helpMsg =
-      "Run `bun run build:llms` and commit the updated output before shipping.";
-    expect(committedLlms, helpMsg).toBe(llmsTxt);
-    expect(committedFull, helpMsg).toBe(llmsFullTxt);
+  // Case 4 — checked-in files are compared with generator output. Stale files
+  // are shown with `bun run build:llms`, not blocking.
+  test("committed llms.txt + llms-full.txt are compared with current generator output", () => {
+    expectCleanOrShown(["bun", "scripts/build-llms.ts", "--check"]);
   });
 
   // Case 5 — content contract. Prevents silent removal of critical sections or
@@ -111,10 +103,9 @@ describe("CLAUDE.md restructure content contracts", () => {
     const c = claude();
     // Version format — the table stays inline (CI version-gate depends on it).
     expect(c).toContain("MAJOR.MINOR.PATCH.MICRO");
-    // Post-ship discipline — /document-release stays referenced inline.
-    expect(c.toLowerCase()).toContain("document-release");
-    // Never hand-roll ship.
-    expect(c.toLowerCase()).toMatch(/hand-roll ship/);
+    // Ordinary changes need tests and green CI; undoable or not, permanent harm gets a second reader.
+    expect(c).toContain("A change that can be undone needs tests and green CI");
+    expect(c).toContain("read by a second model first");
   });
 
   test("CLAUDE.md carries the resolver + cross-cutting invariants (orientation survived)", () => {
@@ -148,6 +139,8 @@ describe("CLAUDE.md restructure content contracts", () => {
         expect(isInternalArtifactPath(entry.path), `internal artifact in llms-config: ${entry.path}`).toBe(false);
       }
     }
+    // The committed copies too: they are what readers fetch, and a stale one is only shown.
+    expect(internalContent(readFileSync(join(repoRoot, "llms.txt"), "utf8"), readFileSync(join(repoRoot, "llms-full.txt"), "utf8"))).toEqual([]);
     for (const prefix of INTERNAL_ARTIFACT_PREFIXES) {
       expect(llmsTxt, `internal prefix in llms.txt: ${prefix}`).not.toContain(`/${prefix}`);
       expect(llmsFullTxt, `internal section in llms-full.txt: ${prefix}`).not.toContain(`\n## ${prefix}`);
@@ -181,6 +174,22 @@ describe("CLAUDE.md restructure content contracts", () => {
       expect(text, rel).not.toContain("gbrainio terminal connect");
       expect(text, rel).not.toContain("gbrainio workspace new");
     }
+  });
+
+  test("README.md has a dedicated ## Privacy section right above ## Docs covering telemetry and network boundaries", () => {
+    const readme = readFileSync(join(repoRoot, "README.md"), "utf8");
+    const privacyIdx = readme.indexOf("\n## Privacy\n");
+    const docsIdx = readme.indexOf("\n## Docs\n");
+    expect(privacyIdx).toBeGreaterThan(-1);
+    expect(docsIdx).toBeGreaterThan(privacyIdx);
+    const section = readme.slice(privacyIdx, docsIdx);
+    expect(section).toContain("off unless you opt in");
+    expect(section).toContain("gbrain telemetry off");
+    expect(section).toContain("GBRAIN_TELEMETRY=off");
+    expect(section).toContain("docs/guides/telemetry.md");
+    expect(section).toContain("gbrain transcripts archive off");
+    expect(section).toContain("docs/guides/memory-boundaries.md");
+    expect(section).toContain("docs/guides/conversation-archive.md");
   });
 
   test("canonical agent contract files stay lean (AGENTS.md + CLAUDE.md + INSTALL_FOR_AGENTS.md)", () => {

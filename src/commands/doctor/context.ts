@@ -48,12 +48,20 @@ export interface DoctorEntry {
   engineChecks?: readonly string[];
   /** The lowest tier that runs this entry (default `standard`). */
   tier?: DoctorTier;
+  /** Entry only runs under `--scope=all` (skipped under `--scope=brain`). */
+  scopeAllOnly?: boolean;
   /**
    * #6696 B1: an `ops` entry whose reads go past counters, config and catalog on
    * PGLite. Under `--tier ops` on PGLite it reports `not_applicable` instead of
    * running, and the ops report stays complete.
    */
   opsPglite?: 'not_applicable';
+  /** The entry's checks are never stored as a last known result: they describe this machine only. */
+  unrecorded?: true;
+  /** Only the owner of this machine ever gets it, so a remote caller is never told that it exists. */
+  ownerOnly?: true;
+  /** When false, the entry produces no checks for this run; normal traversal still invokes run(ctx) (which returns []), while expired-budget, ops-skip, --only unrun, and last-known bookkeeping omit it. */
+  appliesTo?(ctx: DoctorContext): boolean;
   run(ctx: DoctorContext): Promise<Check[] | typeof STOP_DOCTOR>;
 }
 
