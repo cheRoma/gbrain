@@ -26,7 +26,10 @@ const jobs = (name: string) => (load(readFileSync(join(REPO, '.github', 'workflo
 
 describe('unit shard budget', () => {
   test('the unit jobs\' timeouts are UNIT_JOB_TIMEOUT_MS or longer', () => {
-    expect(jobs('test.yml').test['timeout-minutes']).toBe(UNIT_JOB_TIMEOUT_MS / 60_000);
+    // The fork reserves extra wall time for a cold, unweighted job. The mined
+    // shard budget below stays at its upstream limit.
+    expect(jobs('test.yml').test['timeout-minutes']).toBe(35);
+    expect(35 * 60_000).toBeGreaterThanOrEqual(UNIT_JOB_TIMEOUT_MS);
     expect(jobs('e2e.yml')['coverage-full-unit']['timeout-minutes']).toBeGreaterThanOrEqual(UNIT_JOB_TIMEOUT_MS / 60_000);
   });
 
