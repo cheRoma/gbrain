@@ -23,6 +23,7 @@ import { failingFrom, ISSUE_LABEL, ISSUE_MARKER, renderRedFrom } from './upgrade
 import { cellId, runCell, type BrainShape, type Engine, type Fault, type Keys } from './upgrade-matrix/cell.ts';
 import { CHECKS, loadKnownExceptions, summarize, type CellSummary } from './upgrade-matrix/verdict.ts';
 import { AGENT_FILED_LABEL } from './lib/gh-issue.ts';
+import { candidateCommit, releaseCommit, RELEASE_REMOTE, RELEASE_REFS } from './upgrade-matrix/git.ts';
 
 const REPO = 'garrytan/gbrain';
 const ROOT = resolve(import.meta.dir, '..');
@@ -34,13 +35,9 @@ const flag = (name: string, fallback?: string) => { const i = argv.indexOf(name)
 const git = (...args: string[]) => execFileSync('git', ['-C', ROOT, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 function ensureCommit(ref: string): string {
-  const has = spawnSync('git', ['-C', ROOT, 'rev-parse', '--verify', '--quiet', ref + '^{commit}'], { encoding: 'utf8' });
-  if (has.status === 0) return has.stdout.trim();
-  const fetch = RELEASE_TAG.test(ref) || ref === 'stable'
-    ? ['fetch', '--quiet', '--no-tags', 'origin', '+refs/tags/' + ref + ':refs/tags/' + ref]
-    : ['fetch', '--quiet', '--no-tags', 'origin', ref];
-  execFileSync('git', ['-C', ROOT, ...fetch], { stdio: ['ignore', 'pipe', 'pipe'] });
-  return git('rev-parse', ref + '^{commit}');
+  return RELEASE_TAG.test(ref) || ref === 'stable'
+    ? releaseCommit(ROOT, ref)
+    : candidateCommit(ROOT, ref);
 }
 
 const commitVersion = (sha: string) => git('show', sha + ':VERSION').split('\n')[0]!.trim();
@@ -114,17 +111,17 @@ async function plan(): Promise<void> {
     + (skipped.length ? '; skipped ' + skipped.map(s => s.role + ': ' + s.reason).join('; ') : '') + '; ' + cells.length + ' cells in ' + jobs.length + ' jobs');
 }
 
-/** The stable tag's release version, or null when the tag does not exist or cannot be read. */
+/** The publisher's stable release, independent of the checkout's fork origin. */
 function stableVersion(): string | null {
-  const ls = spawnSync('git', ['-C', ROOT, 'ls-remote', '--tags', 'origin', 'refs/tags/stable'], { encoding: 'utf8' });
+  const ls = spawnSync('git', ['-C', ROOT, 'ls-remote', '--tags', RELEASE_REMOTE, 'refs/tags/stable'], { encoding: 'utf8' });
   if (ls.status !== 0 || !ls.stdout.trim()) return null;
   try { return commitVersion(ensureCommit('stable')); } catch { return null; }
 }
 
-/** Every stable-v<version> record tag on origin with its creation time (the promotion), fetched first. */
+/** Every publisher stable-v<version> tag with its promotion time, fetched first. */
 function stableRecordTags(): StableRecordTag[] {
-  execFileSync('git', ['-C', ROOT, 'fetch', '--quiet', '--no-tags', '--force', 'origin', '+refs/tags/stable-v*:refs/tags/stable-v*'], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const out = git('for-each-ref', '--format=%(refname:strip=2)%09%(creatordate:iso-strict)', 'refs/tags/stable-v*');
+  execFileSync('git', ['-C', ROOT, 'fetch', '--quiet', '--no-tags', '--prune', RELEASE_REMOTE, '+refs/tags/stable-v*:' + RELEASE_REFS + 'stable-v*'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const out = git('for-each-ref', '--format=%(refname:strip=3)%09%(creatordate:iso-strict)', RELEASE_REFS + 'stable-v*');
   return out.split('\n').filter(Boolean).flatMap(line => {
     const [name, date] = line.split('\t');
     const m = /^stable-v(\d+\.\d+\.\d+(?:\.\d+)?)$/.exec(name ?? '');
@@ -149,8 +146,9 @@ async function cell(): Promise<void> {
   const brains: BrainShape[] = brainFlag === 'both' ? ['repo-less', 'repo'] : [brainFlag as BrainShape];
   const outDir = resolve(flag('--out-dir', 'upgrade-matrix-out')!);
   mkdirSync(outDir, { recursive: true });
-  ensureCommit(from.sha);
-  ensureCommit(p.candidate.sha);
+  releaseCommit(ROOT, from.tag, from.sha);
+  if (p.candidate.tag) releaseCommit(ROOT, p.candidate.tag, p.candidate.sha);
+  else ensureCommit(p.candidate.sha);
   const exceptions = loadKnownExceptions();
   let red = false;
   for (const brain of brains) {

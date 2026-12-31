@@ -4,8 +4,9 @@ name: Upgrade matrix
 # each through its own updater to one candidate, and check the candidate on the
 # upgraded brain (scripts/upgrade-matrix.ts; docs/ci-upgrade-matrix.md).
 #
-# The gate runs from master: dispatch and schedule runs refuse any other ref,
-# check out master's harness (this workflow and scripts/upgrade-matrix*), and
+# The upstream gate runs from master; forks use their trusted default branch.
+# Dispatch and schedule runs refuse any other ref,
+# check out that branch's harness (this workflow and scripts/upgrade-matrix*), and
 # take the candidate as an input that is only ever installed as the subject.
 # The plan job records the harness commit, the candidate tag, commit and tree,
 # and the from-versions in the upgrade-matrix-plan artifact; the summary job
@@ -96,13 +97,21 @@ jobs:
       candidate_sha: ${{ steps.plan.outputs.candidate_sha }}
       harness_sha: ${{ steps.harness.outputs.sha }}
     steps:
-      - name: Refuse a gate run from any ref but master
-        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/master'
+      - name: Refuse a gate run outside the trusted harness branch
         env:
           REF: ${{ github.ref }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          echo "::error::The upgrade matrix gate runs only from master's workflow and harness (this run is on $REF). Dispatch it with --ref master and pass the candidate as the input."
-          exit 1
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then exit 0; fi
+          branch=master
+          if [ "$REPO" != garrytan/gbrain ]; then branch="$DEFAULT_BRANCH"; fi
+          if [ -z "$branch" ] || [ "$REF" != "refs/heads/$branch" ]; then
+            echo "::error::Dispatch the upgrade matrix from the trusted harness branch ($branch), passing the candidate as an input."
+            exit 1
+          fi
       - id: checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
         timeout-minutes: 6
@@ -132,6 +141,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           INPUT_CANDIDATE: ${{ inputs.candidate }}
           INPUT_FROM: ${{ inputs.from }}
@@ -145,6 +156,8 @@ jobs:
             workflow_dispatch) candidate="$INPUT_CANDIDATE"; profile="full" ;;
             *) candidate=""; profile="full" ;;
           esac
+          # A fork qualifies its own head, not an unrelated upstream release.
+          if [ "$REPO" != garrytan/gbrain ] && [ -z "$candidate" ]; then candidate="$HEAD_SHA"; fi
           args=(plan --candidate "$candidate" --profile "$profile" --out upgrade-matrix-plan.json)
           if [ -n "${INPUT_FROM:-}" ]; then args+=(--from "$INPUT_FROM"); fi
           bun scripts/upgrade-matrix.ts "${args[@]}"
