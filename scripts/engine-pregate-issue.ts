@@ -5,6 +5,8 @@
  *
  *   bun scripts/engine-pregate-issue.ts --report <report.json> --result <pregate job result> --build <rustbuild outcome>
  *     --rustcheck <final check step conclusion> --run-id <id> --repo <owner/name> [--dry-run]
+ * Forks pass --engines postgres to file PostgreSQL failures. --check-postgres
+ * validates that report locally without calling GitHub or needing a token.
  *
  * An allow-list, two paths, nothing else:
  * - The standing `Nightly known-red` issue is updated (or opened, when none is open) ONLY when the report proves the
@@ -61,7 +63,7 @@ const rustCaseProblem = (c: Obj | null): string | null => {
 };
 
 /** What the run handed over. `report` is the parsed report.json; `reportProblem` says why there is none. */
-export interface RunFacts { result: string; build: string; rustcheck: string; report: unknown; reportProblem?: string }
+export interface RunFacts { result: string; build: string; rustcheck: string; report: unknown; reportProblem?: string; engines?: string }
 
 type Obj = Record<string, unknown>;
 const obj = (v: unknown): Obj | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Obj) : null);
@@ -103,6 +105,29 @@ function engineProblems(kind: string, e: Obj | null): string[] {
   const missing = ARMS.filter(arm => !obj(arms?.[arm]));
   if (missing.length) out.push(`${kind} retrieval has no ${missing.join(', ')} score`);
   if (!(n('scoreable')! > 0) || n('all_arms') !== n('scoreable')) out.push(`${kind} retrieval scored every arm on ${n('all_arms') ?? 'no'} of ${n('scoreable') ?? 'no'} scoreable questions`);
+  return out;
+}
+
+/** Fork gate: missing or partial PostgreSQL evidence must never become a green run. */
+export function postgresProblems(report: unknown): string[] {
+  const r = obj(report);
+  if (r?.schema !== 'engine-pregate/1') return ['report.json is missing or has an unsupported schema'];
+  const engines = Array.isArray(r.engines) ? r.engines.map(obj).filter(e => e?.engine === 'postgres') : [];
+  if (engines.length !== 1) return ['report.json must contain exactly one PostgreSQL result'];
+  const e = engines[0]!;
+  const out = engineProblems('postgres', e);
+  for (const surface of ['cli', 'mcp']) {
+    const suite = obj(obj(e.verbs)?.[surface]);
+    const cases = Array.isArray(suite?.cases) ? suite.cases.map(obj) : [];
+    if (suite?.seeded !== true) out.push(`postgres ${surface} verb seed did not pass`);
+    if (cases.length !== 32 || new Set(cases.map(c => c?.case)).size !== 32 || cases.some(c => typeof c?.case !== 'string')) {
+      out.push(`postgres ${surface} must report all 32 distinct verb checks`);
+    }
+  }
+  const expected = obj(r.sample)?.questions;
+  if (!Number.isInteger(expected) || (expected as number) <= 0 || obj(e.lme)?.questions !== expected) {
+    out.push('postgres retrieval does not cover the requested sample');
+  }
   return out;
 }
 
@@ -148,6 +173,11 @@ export function knownOnlyProblems(f: RunFacts): string[] {
 export interface Filed { action: 'create' | 'update'; title: string; issue?: number; reasons: string[] }
 
 function body(runUrl: string, f: RunFacts, reasons: string[]): string {
+  if (f.engines === 'postgres') {
+    return [`Scheduled run: ${runUrl}`, '', `PostgreSQL pre-gate job: ${text(f.result, 30)}.`, '',
+      ...reasons.map(x => `- ${inert(x, 400)}`), '',
+      "See the run's failed steps and `engine-pregate` artifact for details."].join('\n');
+  }
   const rust = obj(obj(f.report)?.rust);
   const lines = [`Scheduled run: ${runUrl}`, '', `Rust: ${text(rust?.status ?? 'unknown', 20)}. ${text(rust?.detail ?? '', 600)}`, ''];
   if (reasons.length) lines.push('The report does not show a run that failed only on the known Rust gap:', '', ...reasons.slice(0, 40).map(x => `- ${inert(x, 400)}`), '');
@@ -170,7 +200,9 @@ function body(runUrl: string, f: RunFacts, reasons: string[]): string {
 
 /** Files this run's issue: the standing known-red issue for the known gap alone, a new issue for anything else. */
 export async function fileIssue(client: GitHubClient, f: RunFacts, runId: number, repo: string, dryRun = false): Promise<Filed> {
-  const reasons = knownOnlyProblems(f);
+  const reasons = f.engines === 'postgres'
+    ? [`the pre-gate job ended ${f.result || 'with no result'}`, ...postgresProblems(f.report), ...(f.reportProblem ? [f.reportProblem] : [])]
+    : knownOnlyProblems(f);
   const runUrl = `https://github.com/${repo}/actions/runs/${runId}`;
   if (reasons.length) {
     const title = `Nightly red: ${WORKFLOW} (run ${runId})`;
@@ -207,13 +239,23 @@ export function readReport(path: string): Pick<RunFacts, 'report' | 'reportProbl
 
 if (import.meta.main) {
   const flag = (name: string) => { const i = process.argv.indexOf(name); return i >= 0 ? process.argv[i + 1] ?? '' : ''; };
+  if (process.argv.includes('--check-postgres')) {
+    const read = readReport(flag('--report'));
+    const problems = read.reportProblem ? [read.reportProblem] : postgresProblems(read.report);
+    if (problems.length) {
+      console.error(`PostgreSQL pre-gate failed:\n${problems.map(p => `- ${p}`).join('\n')}`);
+      process.exit(1);
+    }
+    console.log('PostgreSQL pre-gate passed: import, CLI/MCP verbs and complete retrieval.');
+    process.exit(0);
+  }
   const runId = Number(flag('--run-id'));
   const repo = flag('--repo');
   if (!Number.isInteger(runId) || runId <= 0 || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
     console.error('usage: bun scripts/engine-pregate-issue.ts --report <f> --result <r> --build <o> --rustcheck <c> --run-id <id> --repo <owner/name> [--dry-run]');
     process.exit(2);
   }
-  const facts: RunFacts = { result: flag('--result'), build: flag('--build'), rustcheck: flag('--rustcheck'), ...readReport(flag('--report')) };
+  const facts: RunFacts = { result: flag('--result'), build: flag('--build'), rustcheck: flag('--rustcheck'), engines: flag('--engines'), ...readReport(flag('--report')) };
   const filed = await fileIssue(restClient(repo), facts, runId, repo, process.argv.includes('--dry-run'));
   console.log(`[engine-pregate-issue] ${filed.action} ${filed.issue ? `#${filed.issue} ` : ''}${filed.title}${filed.reasons.length ? `: ${filed.reasons.join('; ')}` : ' (known gap only)'}`);
 }

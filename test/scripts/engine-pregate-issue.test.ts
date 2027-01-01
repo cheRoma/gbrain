@@ -74,6 +74,89 @@ const knownReport = () => ({
 });
 const knownRun = (report: unknown = knownReport()): RunFacts => ({ result: 'failure', build: 'success', rustcheck: 'failure', report });
 
+const postgresReport = () => ({
+  schema: 'engine-pregate/1', sample: { questions: 48 },
+  addon: { present: false }, rust: { status: 'not_requested' },
+  engines: [cleanEngine('postgres')],
+});
+
+describe('fork PostgreSQL pre-gate', () => {
+  function check(report: unknown) {
+    const dir = mkdtempSync(join(tmpdir(), 'pregate-postgres-'));
+    try {
+      const path = join(dir, 'report.json');
+      if (report !== undefined) writeFileSync(path, typeof report === 'string' ? report : JSON.stringify(report));
+      return Bun.spawnSync([process.execPath, '--no-env-file', join(ROOT, 'scripts/engine-pregate-issue.ts'),
+        '--check-postgres', '--report', path], { cwd: dir, env: { PATH: process.env.PATH ?? '' } });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+
+  test('a complete PostgreSQL report passes without a Rust addon', () => {
+    const result = check(postgresReport());
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain('PostgreSQL pre-gate passed');
+  });
+
+  test('missing, malformed and incomplete PostgreSQL evidence fail closed', () => {
+    for (const report of [undefined, '{', {}, { ...postgresReport(), schema: 'other/1' },
+      { ...postgresReport(), engines: [] }, { ...postgresReport(), engines: [cleanEngine('postgres'), cleanEngine('postgres')] }]) {
+      const result = check(report);
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain('PostgreSQL pre-gate failed');
+    }
+  });
+
+  test('refusals, truncated suites, missing search arms and timeouts cannot pass', () => {
+    const mutations: Array<(e: ReturnType<typeof cleanEngine>) => void> = [
+      e => { e.ran = false; },
+      e => { e.import_smoke = { ...e.import_smoke, get: { status: 'fail', detail: 'missing page' } }; },
+      e => { e.verbs.mcp.cases[0]!.status = 'refuse'; },
+      e => { e.verbs.cli.cases.pop(); },
+      e => { e.verbs.cli.cases[1] = { ...e.verbs.cli.cases[0]! }; },
+      e => { e.verbs.mcp.seeded = false; },
+      e => { e.lme.answered--; },
+      e => { e.lme.questions--; e.lme.answered--; },
+      e => { e.lme.errors++; },
+      e => { e.lme.all_arms--; },
+      e => { delete e.lme.arms.hybrid; },
+      e => { e.lme.degraded = { vector: 1 }; },
+    ];
+    for (const mutate of mutations) {
+      const r = postgresReport();
+      mutate(r.engines[0]!);
+      expect(check(r).exitCode).toBe(1);
+    }
+  });
+
+  test('fork routing selects PostgreSQL and makes the gate mandatory', () => {
+    const wf = loadYaml(readFileSync(join(ROOT, '.github/workflows/engine-pregate-nightly.yml'), 'utf8')) as any;
+    expect(wf.env.PREGATE_ENGINES).toBe("${{ github.repository == 'garrytan/gbrain' && 'pglite,postgres,rust' || 'postgres' }}");
+    const steps = wf.jobs.pregate.steps as Array<Record<string, any>>;
+    expect(steps.find(s => s.id === 'pregate')!.run).toContain('--engines "$PREGATE_ENGINES"');
+    for (const id of ['toolchain', 'cachename', 'rustcache', 'removeaddon', 'rustbuild', 'rustcheck']) {
+      expect(steps.find(s => s.id === id)?.if).toContain("contains(env.PREGATE_ENGINES, 'rust')");
+    }
+    const gate = steps.find(s => s.id === 'postgrescheck')!;
+    expect(gate.if).toBe("env.PREGATE_ENGINES == 'postgres'");
+    expect(gate.run).toContain('--check-postgres');
+    expect(gate['continue-on-error']).not.toBe(true);
+    expect(wf.jobs.issue.steps.at(-1).run).toContain('--engines "$PREGATE_ENGINES"');
+  });
+
+  test('fork issues describe PostgreSQL and never adopt the known Rust issue', async () => {
+    const fake = fakeClient([standing]);
+    const report = postgresReport();
+    report.engines[0]!.lme.errors = 1;
+    const facts = { ...knownRun(report), engines: 'postgres', build: 'skipped', rustcheck: 'skipped' };
+    const filed = await fileIssue(fake.client, facts, 7, 'example/fork');
+    expect(filed.action).toBe('create');
+    expect(fake.patched()).toEqual([]);
+    expect(fake.posted()[0]).toContain('postgres retrieval had 1 errored');
+    expect(fake.posted()[0]).not.toContain('Rust');
+    expect(fake.posted()[0]).not.toContain('--ref master');
+  });
+});
+
 /** The known report with one PGLite or Postgres engine changed. */
 function withEngine(kind: 'pglite' | 'postgres', change: (e: ReturnType<typeof cleanEngine>) => unknown) {
   const r = knownReport();

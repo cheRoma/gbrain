@@ -16,6 +16,9 @@ name: Engine pre-gate nightly
 #
 # Cost: $0. Embeddings come from a local Ollama all-minilm (384 dimensions) in a service container, through an
 # embedding cache kept between nights. No secret is read.
+#
+# Forks check PostgreSQL only. Its final gate requires complete import, verb and
+# retrieval results; Rust build readiness remains an upstream-only gate.
 
 on:
   schedule:
@@ -43,6 +46,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  PREGATE_ENGINES: ${{ github.repository == 'garrytan/gbrain' && 'pglite,postgres,rust' || 'postgres' }}
   # gbrain-evals at a pinned commit: eval/runner/metrics.ts and eval/runner/longmemeval-cache.ts come from it.
   GBRAIN_EVALS_SHA: 0cb37826cbb23ee5d0374fdd3a8f60bdddb8fd1a
   LME_S_URL: https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned/resolve/98d7416c24c778c2fee6e6f3006e7a073259d48f/longmemeval_s_cleaned.json
@@ -50,7 +54,7 @@ env:
 
 jobs:
   pregate:
-    name: Engine pre-gate (PGLite, Postgres, Rust)
+    name: Engine pre-gate (${{ github.repository == 'garrytan/gbrain' && 'PGLite, Postgres, Rust' || 'Postgres' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     services:
@@ -115,6 +119,7 @@ jobs:
       # The Rust build may fail; the run continues so PGLite and Postgres still report, and the last step fails.
       - name: Install the pinned Rust toolchain
         id: toolchain
+        if: contains(env.PREGATE_ENGINES, 'rust')
         continue-on-error: true
         shell: bash
         run: |
@@ -130,9 +135,12 @@ jobs:
       # The cache name is built in a step so the cache key line holds no long literal value.
       - name: Name the caches
         id: cachename
+        if: contains(env.PREGATE_ENGINES, 'rust')
         run: |
           echo "cargo=rust-pregate-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust/Cargo.lock', 'rust/rust-toolchain.toml') }}" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684
+        id: rustcache
+        if: contains(env.PREGATE_ENGINES, 'rust')
         with:
           path: |
             ~/.cargo/registry
@@ -144,10 +152,12 @@ jobs:
       # The cache restores rust/target, which can hold an addon an older commit built. Remove it
       # first, so a failed build leaves no addon and the last step fails.
       - name: Remove a cached addon
+        id: removeaddon
+        if: contains(env.PREGATE_ENGINES, 'rust')
         run: rm -rf rust/target/addon
       - name: Build the Rust addon
         id: rustbuild
-        if: steps.toolchain.outcome == 'success'
+        if: contains(env.PREGATE_ENGINES, 'rust') && steps.toolchain.outcome == 'success'
         continue-on-error: true
         timeout-minutes: 30
         run: bun run rust:build
@@ -239,7 +249,7 @@ jobs:
           OLLAMA_BASE_URL: http://localhost:11434/v1
           ENGINE_PREGATE_PG_URL: postgres://postgres:postgres@localhost:5432/postgres
           PER_TYPE: ${{ inputs.per_type || '8' }}
-        run: bun --no-env-file scripts/engine-pregate.ts --evals .context/gbrain-evals --out "$OUT" --per-type "$PER_TYPE"
+        run: bun --no-env-file scripts/engine-pregate.ts --evals .context/gbrain-evals --out "$OUT" --per-type "$PER_TYPE" --engines "$PREGATE_ENGINES"
       - name: Write the report to the step summary
         if: always()
         run: cat "$OUT/report.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || echo "No report was written." >> "$GITHUB_STEP_SUMMARY"
@@ -287,9 +297,14 @@ jobs:
         with:
           path: ~/.cache/gbrain-engine-pregate
           key: ${{ steps.embedcache.outputs.cache-primary-key }}
-      # Keep this the last step: the issue job reads its failure as "every step before it passed".
+      - name: Require complete PostgreSQL results on forks
+        id: postgrescheck
+        if: env.PREGATE_ENGINES == 'postgres'
+        run: bun --no-env-file scripts/engine-pregate-issue.ts --check-postgres --report "$OUT/report.json"
+      # Keep this last for upstream: the issue job reads its failure as "every earlier step passed".
       - name: Fail when the Rust addon is missing or the Rust engine was not checked
         id: rustcheck
+        if: contains(env.PREGATE_ENGINES, 'rust')
         env:
           BUILD_OUTCOME: ${{ steps.rustbuild.outcome }}
         run: |
@@ -344,4 +359,4 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: >-
           bun --no-env-file scripts/engine-pregate-issue.ts --report .context/engine-pregate/report.json
-          --result "$RESULT" --build "$BUILD" --rustcheck "$RUSTCHECK" --run-id "$RUN_ID" --repo "$GITHUB_REPOSITORY"
+          --result "$RESULT" --build "$BUILD" --rustcheck "$RUSTCHECK" --run-id "$RUN_ID" --repo "$GITHUB_REPOSITORY" --engines "$PREGATE_ENGINES"
