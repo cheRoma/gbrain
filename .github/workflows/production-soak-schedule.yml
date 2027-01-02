@@ -10,7 +10,7 @@ name: Production soak schedule
 # closed when run evidence cannot be read, and fails visibly when the newest
 # completed release-tag production soak failed or timed out (even after a newer
 # release tag is cut and dispatched) so nightly-watch.yml opens and maintains
-# the nightly incident.
+# the nightly incident. Tags from before this workflow existed are not eligible.
 
 on:
   schedule:
@@ -166,6 +166,19 @@ jobs:
               echo "Skipping ${tag}: stable-v${ver} exists (rolled-back release)."
               continue
             fi
+            # Compatibility tags can predate the workflow entirely. Inspect the
+            # tagged tree, not HEAD: GitHub dispatches the workflow at that ref.
+            workflow_path=".github/workflows/production-soak.yml"
+            workflow_entry="$(git ls-tree "$commit" -- "$workflow_path")"
+            if [ -z "$workflow_entry" ]; then
+              workflow_history="$(git log --full-history -1 --format=%H "$commit" -- "$workflow_path")"
+              if [ -n "$workflow_history" ]; then
+                echo "::error::${tag}: production soak workflow was removed; refusing to skip this release."
+                exit 1
+              fi
+              echo "Skipping ${tag}: predates the production soak workflow."
+              continue
+            fi
             candidate_tag="$tag"
             candidate_tree="$(git rev-parse "refs/tags/${tag}^{tree}")"
             break
@@ -177,8 +190,8 @@ jobs:
           dispatched_tag=""
 
           if [ -z "$candidate_tag" ]; then
-            echo "No release newer than stable; skipping scheduled soak dispatch."
-            echo "Daily soak dispatch skipped: no release newer than stable." >> "$GITHUB_STEP_SUMMARY"
+            echo "No eligible release newer than stable; skipping scheduled soak dispatch."
+            echo "Daily soak dispatch skipped: no eligible release newer than stable." >> "$GITHUB_STEP_SUMMARY"
           else
             while IFS='|' read -r run_id run_status run_conclusion run_sha run_branch run_url; do
               [ -n "$run_id" ] && [ "$run_id" != "-" ] || continue

@@ -813,6 +813,9 @@ describe('production soak cadence and sizing (GST-5050 / R148)', () => {
       git('config', 'user.email', 'ci@localhost');
       git('config', 'user.name', 't');
       git('config', 'commit.gpgsign', 'false');
+      mkdirSync(join(repo, '.github/workflows'), { recursive: true });
+      writeFileSync(join(repo, '.github/workflows/production-soak.yml'), 'on:\n  workflow_dispatch:\n');
+      git('add', '.github/workflows/production-soak.yml');
       writeFileSync(join(repo, 'VERSION'), '0.60.800.0\n');
       git('add', 'VERSION');
       git('commit', '-q', '-m', 'Release v0.60.800.0');
